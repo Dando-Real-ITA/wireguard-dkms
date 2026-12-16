@@ -13,6 +13,7 @@
 
 #include <linux/ip.h>
 #include <linux/ipv6.h>
+#include <linux/slab.h>
 #include <linux/udp.h>
 #include <linux/version.h>
 #include <net/ip_tunnels.h>

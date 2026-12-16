@@ -74,3 +74,10 @@ See [ROUTES.md](ROUTES.md) for the cross-project implementation roadmap.
 ## Notes
 
 The DKMS package version is derived from [version.h](version.h).
+
+## Replay Window Memory
+
+The receive replay window holds 131,008 packet counters on 64-bit systems and
+131,040 on 32-bit systems. Its bitmap uses 16 KiB per keypair, or up to 48 KiB
+per peer while previous, current, and next keypairs coexist. Keypair allocation
+uses `kvzalloc` to avoid requiring one large contiguous physical allocation.

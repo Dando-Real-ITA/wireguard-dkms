@@ -10,7 +10,7 @@ bool __init wg_packet_counter_selftest(void)
 	unsigned int test_num = 0, i;
 	bool success = true;
 
-	counter = kmalloc_obj(*counter);
+	counter = kvzalloc(sizeof(*counter), GFP_KERNEL);
 	if (unlikely(!counter)) {
 		pr_err("nonce counter self-test malloc: FAIL\n");
 		return false;
@@ -99,13 +99,26 @@ bool __init wg_packet_counter_selftest(void)
 	T(0, true);
 	T(COUNTER_WINDOW_SIZE + 1, true);
 
+	T_INIT;
+	T(0, true);
+	T(COUNTER_WINDOW_SIZE, true);
+	T(0, true);
+	T(COUNTER_WINDOW_SIZE + 1, true);
+	T(0, false);
+
+	T_INIT;
+	T(0, true);
+	T(COUNTER_BITS_TOTAL, true);
+	T(0, false);
+	T(COUNTER_BITS_TOTAL, false);
+
 #undef T
 #undef T_LIM
 #undef T_INIT
 
 	if (success)
 		pr_info("nonce counter self-tests: pass\n");
-	kfree(counter);
+	kvfree(counter);
 	return success;
 }
 #endif
