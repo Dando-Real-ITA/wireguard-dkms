@@ -100,11 +100,10 @@ bool __init wg_packet_counter_selftest(void)
 	T(COUNTER_WINDOW_SIZE + 1, true);
 
 	T_INIT;
-	T(0, true);
-	T(COUNTER_WINDOW_SIZE, true);
-	T(0, true);
 	T(COUNTER_WINDOW_SIZE + 1, true);
+	T(1, true);
 	T(0, false);
+	T(1, false);
 
 	T_INIT;
 	T(0, true);

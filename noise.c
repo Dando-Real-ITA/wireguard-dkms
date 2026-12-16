@@ -842,19 +842,20 @@ bool wg_noise_handshake_begin_session(struct noise_handshake *handshake,
 
 	handshake_zero(handshake);
 	rcu_read_lock_bh();
-	if (likely(!READ_ONCE(container_of(handshake, struct wg_peer,
-					   handshake)->is_dead))) {
-		add_new_keypair(keypairs, new_keypair);
-		net_dbg_ratelimited("%s: Keypair %llu created for peer %llu\n",
-				    handshake->entry.peer->device->dev->name,
-				    new_keypair->internal_id,
-				    handshake->entry.peer->internal_id);
-		ret = wg_index_hashtable_replace(
-			handshake->entry.peer->device->index_hashtable,
-			&handshake->entry, &new_keypair->entry);
-	} else {
-		kfree_sensitive(new_keypair);
+	if (unlikely(READ_ONCE(container_of(handshake, struct wg_peer,
+					    handshake)->is_dead))) {
+		rcu_read_unlock_bh();
+		kvfree_sensitive(new_keypair, sizeof(*new_keypair));
+		goto out;
 	}
+	add_new_keypair(keypairs, new_keypair);
+	net_dbg_ratelimited("%s: Keypair %llu created for peer %llu\n",
+			    handshake->entry.peer->device->dev->name,
+			    new_keypair->internal_id,
+			    handshake->entry.peer->internal_id);
+	ret = wg_index_hashtable_replace(
+		handshake->entry.peer->device->index_hashtable,
+		&handshake->entry, &new_keypair->entry);
 	rcu_read_unlock_bh();
 
 out:
