@@ -25,6 +25,7 @@ wg_packet_percpu_multicore_worker_alloc(work_func_t function, void *ptr)
 		w->ptr = ptr;
 		w->cpu = cpu;
 		w->batch = NULL;
+		w->self_batch = 0;
 		INIT_WORK(&w->work, function);
 	}
 	if (crypt_worker) {
@@ -73,12 +74,61 @@ unsigned int wg_packet_consume_batch_bh(struct ptr_ring *ring,
 }
 
 #ifdef DEBUG
+static bool __init wg_crypt_queue_prefer_self_selftest(void)
+{
+	struct crypt_queue queue = { .last_cpu = -1 };
+	unsigned int i, ring_count = 0;
+	int self, cpu;
+	bool success = false;
+
+	queue.rings = kcalloc(nr_cpu_ids, sizeof(*queue.rings), GFP_KERNEL);
+	queue.worker = alloc_percpu(struct multicore_worker);
+	if (!queue.rings || !queue.worker)
+		goto out;
+	for (; ring_count < nr_cpu_ids; ++ring_count) {
+		if (ptr_ring_init(&queue.rings[ring_count], 4, GFP_KERNEL))
+			goto out;
+	}
+
+	local_bh_disable();
+	self = smp_processor_id();
+	if (wg_crypt_queue_next_cpu(&queue, 3, true) != self)
+		goto out_bh;
+	if (ptr_ring_produce(&queue.rings[self], &queue))
+		goto out_bh;
+	for (i = 0; i < 3; ++i) {
+		if (wg_crypt_queue_next_cpu(&queue, 3, true) != self)
+			goto out_bh;
+	}
+	cpu = wg_crypt_queue_next_cpu(&queue, 3, true);
+	if ((num_online_cpus() > 1) != (cpu != self))
+		goto out_bh;
+	ptr_ring_consume(&queue.rings[self]);
+	if (wg_crypt_queue_next_cpu(&queue, 3, true) != self ||
+	    this_cpu_ptr(queue.worker)->self_batch)
+		goto out_bh;
+	success = true;
+out_bh:
+	local_bh_enable();
+out:
+	for (i = 0; i < ring_count; ++i)
+		ptr_ring_cleanup(&queue.rings[i], NULL);
+	free_percpu(queue.worker);
+	kfree(queue.rings);
+	if (!success)
+		pr_err("crypt queue RX prefer-self self-test: FAIL\n");
+	return success;
+}
+
 bool __init wg_packet_queue_batch_selftest(void)
 {
 	struct ptr_ring ring;
 	struct sk_buff *skbs, **batch;
 	unsigned int count, i;
 	bool ring_initialized = false, success = false;
+
+	if (!wg_crypt_queue_prefer_self_selftest())
+		return false;
 
 	skbs = kcalloc(WG_CRYPT_CHUNK_PACKETS + 2, sizeof(*skbs), GFP_KERNEL);
 	batch = kmalloc_array(WG_CRYPT_CHUNK_PACKETS, sizeof(*batch), GFP_KERNEL);

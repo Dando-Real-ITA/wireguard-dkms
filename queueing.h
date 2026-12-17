@@ -140,26 +140,46 @@ enum {
 };
 
 /* Picks the CPU, and so the per-CPU ring, for the next crypt job.
- * Fast path: while the last CPU's ring is empty its worker keeps up, so all
- * jobs stay on that one CPU, with no extra wakeups and hot caches.
- * Once its ring backs up, keep using it until the batch counter reaches
- * batch_max, then move to the next online CPU. Keeping a target for a batch
- * matters on RX: waking an idle worker on another CPU costs an IPI, and paying
- * that per packet saturates the CPU of the single RSS queue a peer's outer flow lands
- * on; later queue_work_on() calls find the work pending or running.
- * RX also skips the calling CPU, which is busy with softirq work; decryption
- * queued there runs late and stalls the in-order per-peer queue behind it.
+ * RX prefers the calling (softirq) CPU: the skb is cache-hot there and no
+ * other CPU needs waking. It takes jobs while its ring is empty, then up to
+ * batch_max more until the ring is seen empty again (per-CPU count, so RX CPUs
+ * of different peers do not interfere). Beyond that, RX spreads as below but
+ * skips the calling CPU.
+ * Spreading: while the last CPU's ring is empty its worker keeps up, so jobs
+ * stay on that CPU, with no extra wakeups and hot caches. Once its ring backs
+ * up, keep using it until the batch counter reaches batch_max, then move to the
+ * next online CPU. Keeping a target for a batch matters on RX: waking an idle
+ * worker on another CPU costs an IPI, and paying that per packet saturates the
+ * CPU of the single RSS queue a peer's outer flow lands on; later
+ * queue_work_on() calls find the work pending or running.
  * Callers have BH disabled. Races on last_cpu and batch are harmless: at worst
  * a job lands on another CPU than intended.
  */
 static inline int wg_crypt_queue_next_cpu(struct crypt_queue *queue, unsigned int batch_max,
-					  bool skip_self)
+					  bool prefer_self)
 {
-	int cpu = READ_ONCE(queue->last_cpu);
+	int self = smp_processor_id();
+	int cpu;
 	unsigned int n;
 
+	if (prefer_self) {
+		struct multicore_worker *w = this_cpu_ptr(queue->worker);
+
+		/* Lock-free hint; rings are never resized. */
+		if (__ptr_ring_empty(&queue->rings[self])) {
+			if (w->self_batch)
+				w->self_batch = 0;
+			return self;
+		}
+		if (w->self_batch < batch_max) {
+			++w->self_batch;
+			return self;
+		}
+	}
+
+	cpu = READ_ONCE(queue->last_cpu);
 	if (likely(cpu >= 0 && cpu < nr_cpu_ids && cpu_online(cpu) &&
-		   !(skip_self && cpu == smp_processor_id()))) {
+		   !(prefer_self && cpu == self))) {
 		/* Lock-free hint; rings are never resized. */
 		if (__ptr_ring_empty(&queue->rings[cpu])) {
 			if (READ_ONCE(queue->batch))
@@ -174,7 +194,7 @@ static inline int wg_crypt_queue_next_cpu(struct crypt_queue *queue, unsigned in
 	}
 	WRITE_ONCE(queue->batch, 0);
 	cpu = wg_cpumask_next_online(&queue->last_cpu);
-	if (skip_self && cpu == smp_processor_id() && num_online_cpus() > 1)
+	if (prefer_self && cpu == self && num_online_cpus() > 1)
 		cpu = wg_cpumask_next_online(&queue->last_cpu);
 	return cpu;
 }
