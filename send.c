@@ -318,13 +318,21 @@ static void wg_packet_create_data(struct wg_peer *peer, struct sk_buff *first)
 		goto err;
 
 	ret = wg_queue_enqueue_per_device_and_peer(&wg->encrypt_queue, &peer->tx_queue, first,
-						   wg->packet_crypt_wq);
+						   wg->packet_crypt_wq, false);
 	if (unlikely(ret == -EPIPE))
 		wg_queue_enqueue_per_peer_tx(first, PACKET_STATE_DEAD);
 err:
 	rcu_read_unlock_bh();
 	if (likely(!ret || ret == -EPIPE))
 		return;
+	if (ret == -ENOSPC) {
+		struct sk_buff *skb, *next;
+		unsigned long n = 0;
+
+		skb_list_walk_safe(first, skb, next)
+			++n;
+		DEV_STATS_ADD(wg->dev, tx_dropped, n);
+	}
 	wg_noise_keypair_put(PACKET_CB(first)->keypair, false);
 	wg_peer_put(peer);
 	kfree_skb_list(first);

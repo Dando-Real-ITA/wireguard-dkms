@@ -30,6 +30,7 @@ struct crypt_queue {
 	struct ptr_ring ring;
 	struct multicore_worker __percpu *worker;
 	int last_cpu;
+	unsigned int batch;
 };
 
 struct prev_queue {

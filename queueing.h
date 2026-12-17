@@ -128,6 +128,34 @@ static inline int wg_cpumask_next_online(int *last_cpu)
 	return cpu;
 }
 
+enum { WG_RX_CRYPT_BATCH = 128 };
+
+/* Picks the CPU for the next packet's decryption work. Waking an idle worker
+ * on another CPU costs an IPI, and paying that per packet saturates the CPU of
+ * the single RSS queue a peer's outer flow lands on. So keep the same target
+ * for a batch of packets: later queue_work_on() calls then find the work
+ * pending or running. Workers share the device ring, so any awake worker drains
+ * it. Also skip the calling CPU, which is busy with softirq work; decryption
+ * queued there runs late and stalls the in-order per-peer queue behind it.
+ * Callers have BH disabled. Races on last_cpu and batch are harmless.
+ */
+static inline int wg_cpumask_next_online_batched(int *last_cpu, unsigned int *batch)
+{
+	int cpu = READ_ONCE(*last_cpu);
+	unsigned int n = READ_ONCE(*batch) + 1;
+
+	if (n < WG_RX_CRYPT_BATCH && cpu >= 0 && cpu < nr_cpu_ids && cpu_online(cpu) &&
+	    cpu != smp_processor_id()) {
+		WRITE_ONCE(*batch, n);
+		return cpu;
+	}
+	WRITE_ONCE(*batch, 0);
+	cpu = wg_cpumask_next_online(last_cpu);
+	if (cpu == smp_processor_id() && num_online_cpus() > 1)
+		cpu = wg_cpumask_next_online(last_cpu);
+	return cpu;
+}
+
 void wg_prev_queue_init(struct prev_queue *queue);
 
 /* Multi producer */
@@ -153,7 +181,7 @@ static inline void wg_prev_queue_drop_peeked(struct prev_queue *queue)
 
 static inline int wg_queue_enqueue_per_device_and_peer(
 	struct crypt_queue *device_queue, struct prev_queue *peer_queue,
-	struct sk_buff *skb, struct workqueue_struct *wq)
+	struct sk_buff *skb, struct workqueue_struct *wq, bool batch)
 {
 	int cpu;
 
@@ -167,7 +195,8 @@ static inline int wg_queue_enqueue_per_device_and_peer(
 	/* Then we queue it up in the device queue, which consumes the
 	 * packet as soon as it can.
 	 */
-	cpu = wg_cpumask_next_online(&device_queue->last_cpu);
+	cpu = batch ? wg_cpumask_next_online_batched(&device_queue->last_cpu, &device_queue->batch) :
+		      wg_cpumask_next_online(&device_queue->last_cpu);
 	if (unlikely(ptr_ring_produce_bh(&device_queue->ring, skb)))
 		return -EPIPE;
 	queue_work_on(cpu, wq, &per_cpu_ptr(device_queue->worker, cpu)->work);

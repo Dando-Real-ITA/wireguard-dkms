@@ -529,13 +529,15 @@ static void wg_packet_consume_data(struct wg_device *wg, struct sk_buff *skb)
 		goto err;
 
 	ret = wg_queue_enqueue_per_device_and_peer(&wg->decrypt_queue, &peer->rx_queue, skb,
-						   wg->packet_crypt_wq);
+						   wg->packet_crypt_wq, true);
 	if (unlikely(ret == -EPIPE))
 		wg_queue_enqueue_per_peer_rx(skb, PACKET_STATE_DEAD);
 	if (likely(!ret || ret == -EPIPE)) {
 		rcu_read_unlock_bh();
 		return;
 	}
+	if (ret == -ENOSPC)
+		DEV_STATS_INC(wg->dev, rx_dropped);
 err:
 	wg_noise_keypair_put(PACKET_CB(skb)->keypair, false);
 err_keypair:
