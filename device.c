@@ -172,6 +172,9 @@ static netdev_tx_t wg_xmit(struct sk_buff *skb, struct net_device *dev)
 
 	mtu = skb_valid_dst(skb) ? dst_mtu(skb_dst(skb)) : dev->mtu;
 
+	/* Preserve the inner-flow hash across GSO segmentation and staging. */
+	skb_get_hash(skb);
+
 	__skb_queue_head_init(&packets);
 	if (!skb_is_gso(skb)) {
 		skb_mark_not_on_list(skb);
