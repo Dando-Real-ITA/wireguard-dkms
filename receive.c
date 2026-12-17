@@ -245,13 +245,15 @@ static void keep_key_fresh(struct wg_peer *peer)
 	}
 }
 
-static bool decrypt_packet(struct sk_buff *skb, struct noise_keypair *keypair)
+static bool decrypt_packet(struct sk_buff *skb, struct noise_keypair *keypair,
+			   bool *auth_failure)
 {
 	struct scatterlist sg[MAX_SKB_FRAGS + 8];
 	struct sk_buff *trailer;
 	unsigned int offset;
 	int num_frags;
 
+	*auth_failure = false;
 	if (unlikely(!keypair))
 		return false;
 
@@ -283,8 +285,10 @@ static bool decrypt_packet(struct sk_buff *skb, struct noise_keypair *keypair)
 
 	if (!chacha20poly1305_decrypt_sg_inplace(sg, skb->len, NULL, 0,
 					         PACKET_CB(skb)->nonce,
-						 keypair->receiving.key))
+						 keypair->receiving.key)) {
+		*auth_failure = true;
 		return false;
+	}
 
 	/* Another ugly situation of pushing and pulling the header so as to
 	 * keep endpoint information intact.
@@ -469,11 +473,14 @@ int wg_packet_rx_poll(struct napi_struct *napi, int budget)
 					    peer->device->dev->name,
 					    PACKET_CB(skb)->nonce,
 					    READ_ONCE(keypair->receiving_counter.counter));
+			DEV_STATS_INC(peer->device->dev, rx_dropped);
 			goto next;
 		}
 
-		if (unlikely(wg_socket_endpoint_from_skb(&endpoint, skb)))
+		if (unlikely(wg_socket_endpoint_from_skb(&endpoint, skb))) {
+			DEV_STATS_INC(peer->device->dev, rx_dropped);
 			goto next;
+		}
 
 		wg_reset_packet(skb, false);
 		wg_packet_consume_data_done(peer, skb, &endpoint);
@@ -505,9 +512,20 @@ void wg_packet_decrypt_worker(struct work_struct *work)
 	while ((count = wg_packet_consume_batch_bh(ring, batch, false)) != 0) {
 		for (i = 0; i < count; ++i) {
 			struct sk_buff *skb = batch[i];
-			enum packet_state state =
-				likely(decrypt_packet(skb, PACKET_CB(skb)->keypair)) ?
-					PACKET_STATE_CRYPTED : PACKET_STATE_DEAD;
+			bool auth_failure;
+			bool decrypted = decrypt_packet(skb, PACKET_CB(skb)->keypair,
+							&auth_failure);
+			enum packet_state state = likely(decrypted) ? PACKET_STATE_CRYPTED :
+								       PACKET_STATE_DEAD;
+
+			if (unlikely(!decrypted)) {
+				struct net_device *dev = PACKET_PEER(skb)->device->dev;
+
+				if (auth_failure)
+					DEV_STATS_INC(dev, rx_errors);
+				else
+					DEV_STATS_INC(dev, rx_dropped);
+			}
 
 			wg_queue_enqueue_per_peer_rx(skb, state);
 			if (need_resched())
@@ -535,8 +553,10 @@ static void wg_packet_consume_data(struct wg_device *wg, struct sk_buff *skb)
 
 	ret = wg_queue_enqueue_per_device_and_peer(&wg->decrypt_queue, &peer->rx_queue, skb, 1,
 						   wg->packet_crypt_wq, true);
-	if (unlikely(ret == -EPIPE))
+	if (unlikely(ret == -EPIPE)) {
+		DEV_STATS_INC(wg->dev, rx_dropped);
 		wg_queue_enqueue_per_peer_rx(skb, PACKET_STATE_DEAD);
+	}
 	if (likely(!ret || ret == -EPIPE)) {
 		rcu_read_unlock_bh();
 		return;

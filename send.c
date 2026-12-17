@@ -274,8 +274,11 @@ void wg_packet_tx_worker(struct work_struct *work)
 
 		if (likely(state == PACKET_STATE_CRYPTED))
 			wg_packet_create_data_done(peer, first);
-		else
+		else {
+			DEV_STATS_ADD(peer->device->dev, tx_dropped,
+				      PACKET_CB(first)->queued);
 			kfree_skb_list(first);
+		}
 
 		wg_noise_keypair_put(keypair, false);
 		wg_peer_put(peer);
