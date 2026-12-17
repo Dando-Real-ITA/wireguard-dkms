@@ -66,6 +66,7 @@ struct packet_cb {
 	u32 mtu;
 	u32 queued; /* packets accounted in the prev_queue for this entry */
 	u8 ds;
+	u8 tx_shard;
 };
 
 #define PACKET_CB(skb) ((struct packet_cb *)((skb)->cb))
@@ -106,16 +107,6 @@ static inline void wg_reset_packet(struct sk_buff *skb, bool encapsulating)
 	skb_reset_transport_header(skb);
 	skb_probe_transport_header(skb);
 	skb_reset_inner_headers(skb);
-}
-
-static inline int wg_cpumask_choose_online(int *stored_cpu, unsigned int id)
-{
-	unsigned int cpu = *stored_cpu;
-
-	while (unlikely(cpu >= nr_cpu_ids || !cpu_online(cpu)))
-		cpu = *stored_cpu = cpumask_nth(id % num_online_cpus(), cpu_online_mask);
-
-	return cpu;
 }
 
 /* This function is racy, in the sense that it's called while last_cpu is
@@ -286,10 +277,10 @@ static inline void wg_queue_enqueue_per_peer_tx(struct sk_buff *skb, enum packet
 	 * peer can be freed from below us.
 	 */
 	struct wg_peer *peer = wg_peer_get(PACKET_PEER(skb));
+	struct wg_tx_shard *shard = &peer->tx_shards[PACKET_CB(skb)->tx_shard];
 
 	atomic_set_release(&PACKET_CB(skb)->state, state);
-	queue_work_on(wg_cpumask_choose_online(&peer->serial_work_cpu, peer->internal_id),
-		      peer->device->packet_crypt_wq, &peer->transmit_packet_work);
+	queue_work_on(shard->cpu, peer->device->packet_crypt_wq, &shard->work);
 	wg_peer_put(peer);
 }
 

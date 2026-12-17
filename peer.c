@@ -14,6 +14,8 @@
 #include <linux/lockdep.h>
 #include <linux/rcupdate.h>
 #include <linux/list.h>
+#include <linux/cpu.h>
+#include <linux/log2.h>
 
 static struct kmem_cache *peer_cache;
 static atomic64_t peer_counter = ATOMIC64_INIT(0);
@@ -23,6 +25,7 @@ struct wg_peer *wg_peer_create(struct wg_device *wg,
 			       const u8 preshared_key[NOISE_SYMMETRIC_KEY_LEN])
 {
 	struct wg_peer *peer;
+	unsigned int i;
 	int ret = -ENOMEM;
 
 	lockdep_assert_held(&wg->device_update_lock);
@@ -33,21 +36,39 @@ struct wg_peer *wg_peer_create(struct wg_device *wg,
 	peer = kmem_cache_zalloc(peer_cache, GFP_KERNEL);
 	if (unlikely(!peer))
 		return ERR_PTR(ret);
-	if (unlikely(dst_cache_init(&peer->endpoint_cache, GFP_KERNEL)))
+	peer->tx_shard_count = rounddown_pow_of_two(min_t(unsigned int,
+							 WG_TX_MAX_SHARDS,
+							 num_online_cpus()));
+	peer->tx_shards = kcalloc(peer->tx_shard_count,
+				  sizeof(*peer->tx_shards), GFP_KERNEL);
+	if (unlikely(!peer->tx_shards))
 		goto err;
+	if (unlikely(dst_cache_init(&peer->endpoint_cache, GFP_KERNEL)))
+		goto err_shards;
 
 	peer->device = wg;
 	wg_noise_handshake_init(&peer->handshake, &wg->static_identity,
 				public_key, preshared_key, peer);
 	peer->internal_id = atomic64_inc_return(&peer_counter);
-	peer->serial_work_cpu = nr_cpumask_bits;
 	wg_cookie_init(&peer->latest_cookie);
 	wg_timers_init(peer);
 	wg_cookie_checker_precompute_peer_keys(peer);
 	spin_lock_init(&peer->keypairs.keypair_update_lock);
 	INIT_WORK(&peer->transmit_handshake_work, wg_packet_handshake_send_worker);
-	INIT_WORK(&peer->transmit_packet_work, wg_packet_tx_worker);
-	wg_prev_queue_init(&peer->tx_queue);
+	atomic_set(&peer->tx_queue_count, 0);
+	atomic64_set(&peer->control_tx_bytes, 0);
+	for (i = 0; i < peer->tx_shard_count; ++i) {
+		struct wg_tx_shard *shard = &peer->tx_shards[i];
+		unsigned int cpu_index = (peer->internal_id + i) % num_online_cpus();
+
+		shard->peer = peer;
+		shard->cpu = cpumask_nth(cpu_index, cpu_online_mask);
+		u64_stats_init(&shard->tx_bytes_syncp);
+		u64_stats_set(&shard->tx_bytes, 0);
+		wg_prev_queue_init(&shard->queue);
+		shard->queue.shared_count = &peer->tx_queue_count;
+		INIT_WORK(&shard->work, wg_packet_tx_worker);
+	}
 	wg_prev_queue_init(&peer->rx_queue);
 	rwlock_init(&peer->endpoint_lock);
 	kref_init(&peer->refcount);
@@ -64,6 +85,8 @@ struct wg_peer *wg_peer_create(struct wg_device *wg,
 	pr_debug("%s: Peer %llu created\n", wg->dev->name, peer->internal_id);
 	return peer;
 
+err_shards:
+	kfree(peer->tx_shards);
 err:
 	kmem_cache_free(peer_cache, peer);
 	return ERR_PTR(ret);
@@ -111,13 +134,13 @@ static void peer_remove_after_dead(struct wg_peer *peer)
 	/* The transition between packet encryption/decryption queues isn't
 	 * guarded by is_dead, but each reference's life is strictly bounded by
 	 * two generations: once for parallel crypto and once for serial
-	 * ingestion, so we can simply flush twice, and be sure that we no
-	 * longer have references inside these queues.
+	 * ingestion (now across the TX shards), so we can simply flush twice,
+	 * and be sure that we no longer have references inside these queues.
 	 */
 
 	/* a) For encrypt/decrypt. */
 	flush_workqueue(peer->device->packet_crypt_wq);
-	/* b.1) For send (but not receive, since that's napi). */
+	/* b.1) For all TX shard workers (but not receive, since that's NAPI). */
 	flush_workqueue(peer->device->packet_crypt_wq);
 	/* b.2.1) For receive (but not send, since that's wq). */
 	napi_disable(&peer->napi);
@@ -189,9 +212,13 @@ void wg_peer_remove_all(struct wg_device *wg)
 static void rcu_release(struct rcu_head *rcu)
 {
 	struct wg_peer *peer = container_of(rcu, struct wg_peer, rcu);
+	unsigned int i;
 
 	dst_cache_destroy(&peer->endpoint_cache);
-	WARN_ON(wg_prev_queue_peek(&peer->tx_queue) || wg_prev_queue_peek(&peer->rx_queue));
+	for (i = 0; i < peer->tx_shard_count; ++i)
+		WARN_ON(wg_prev_queue_peek(&peer->tx_shards[i].queue));
+	WARN_ON(wg_prev_queue_peek(&peer->rx_queue));
+	kfree(peer->tx_shards);
 
 	/* The final zeroing takes care of clearing any remaining handshake key
 	 * material and other potentially sensitive information.

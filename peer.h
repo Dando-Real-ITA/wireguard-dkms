@@ -14,9 +14,24 @@
 #include <linux/netfilter.h>
 #include <linux/spinlock.h>
 #include <linux/kref.h>
+#include <linux/u64_stats_sync.h>
 #include <net/dst_cache.h>
 
 struct wg_device;
+struct wg_peer;
+
+enum {
+	WG_TX_MAX_SHARDS = 16
+};
+
+struct wg_tx_shard {
+	struct wg_peer *peer;
+	struct prev_queue queue;
+	struct work_struct work;
+	unsigned int cpu;
+	struct u64_stats_sync tx_bytes_syncp;
+	u64_stats_t tx_bytes;
+};
 
 struct endpoint {
 	union {
@@ -36,9 +51,11 @@ struct endpoint {
 
 struct wg_peer {
 	struct wg_device *device;
-	struct prev_queue tx_queue, rx_queue;
+	struct wg_tx_shard *tx_shards;
+	unsigned int tx_shard_count;
+	atomic_t tx_queue_count;
+	struct prev_queue rx_queue;
 	struct sk_buff_head staged_packet_queue;
-	int serial_work_cpu;
 	bool is_dead;
 	struct noise_keypairs keypairs;
 	struct endpoint endpoint;
@@ -46,10 +63,11 @@ struct wg_peer {
 	rwlock_t endpoint_lock;
 	struct noise_handshake handshake;
 	atomic64_t last_sent_handshake;
-	struct work_struct transmit_handshake_work, clear_peer_work, transmit_packet_work;
+	struct work_struct transmit_handshake_work, clear_peer_work;
 	struct cookie latest_cookie;
 	struct hlist_node pubkey_hash;
-	u64 rx_bytes, tx_bytes;
+	u64 rx_bytes;
+	atomic64_t control_tx_bytes;
 	struct timer_list timer_retransmit_handshake, timer_send_keepalive;
 	struct timer_list timer_new_handshake, timer_zero_key_material;
 	struct timer_list timer_persistent_keepalive;

@@ -74,6 +74,39 @@ unsigned int wg_packet_consume_batch_bh(struct ptr_ring *ring,
 }
 
 #ifdef DEBUG
+static bool __init wg_prev_queue_shared_count_selftest(void)
+{
+	struct prev_queue queues[2];
+	struct sk_buff *skbs;
+	atomic_t shared_count;
+	bool success = false;
+	unsigned int i;
+
+	skbs = kcalloc(2, sizeof(*skbs), GFP_KERNEL);
+	if (!skbs)
+		return false;
+	wg_prev_queue_init(&queues[0]);
+	wg_prev_queue_init(&queues[1]);
+	atomic_set(&shared_count, MAX_QUEUED_PACKETS - 1);
+	queues[0].shared_count = &shared_count;
+	queues[1].shared_count = &shared_count;
+
+	if (!wg_prev_queue_enqueue(&queues[0], &skbs[0], 1) ||
+	    wg_prev_queue_enqueue(&queues[1], &skbs[1], 1) ||
+	    atomic_read(&shared_count) != MAX_QUEUED_PACKETS ||
+	    wg_prev_queue_dequeue(&queues[0]) != &skbs[0] ||
+	    atomic_read(&shared_count) != MAX_QUEUED_PACKETS - 1)
+		goto out;
+	success = true;
+out:
+	for (i = 0; i < ARRAY_SIZE(queues); ++i)
+		wg_prev_queue_dequeue(&queues[i]);
+	kfree(skbs);
+	if (!success)
+		pr_err("crypt queue shared TX count self-test: FAIL\n");
+	return success;
+}
+
 static bool __init wg_crypt_queue_prefer_self_selftest(void)
 {
 	struct crypt_queue queue = { .last_cpu = -1 };
@@ -128,6 +161,8 @@ bool __init wg_packet_queue_batch_selftest(void)
 	bool ring_initialized = false, success = false;
 
 	if (!wg_crypt_queue_prefer_self_selftest())
+		return false;
+	if (!wg_prev_queue_shared_count_selftest())
 		return false;
 
 	skbs = kcalloc(WG_CRYPT_CHUNK_PACKETS + 2, sizeof(*skbs), GFP_KERNEL);
@@ -303,6 +338,7 @@ void wg_prev_queue_init(struct prev_queue *queue)
 	queue->head = queue->tail = STUB(queue);
 	queue->peeked = NULL;
 	atomic_set(&queue->count, 0);
+	queue->shared_count = NULL;
 	BUILD_BUG_ON(
 		offsetof(struct sk_buff, next) != offsetof(struct prev_queue, empty.next) -
 							offsetof(struct prev_queue, empty) ||
@@ -321,12 +357,13 @@ static void __wg_prev_queue_enqueue(struct prev_queue *queue, struct sk_buff *sk
  */
 bool wg_prev_queue_enqueue(struct prev_queue *queue, struct sk_buff *skb, unsigned int packets)
 {
-	int count = atomic_read(&queue->count);
+	atomic_t *count_ptr = queue->shared_count ? queue->shared_count : &queue->count;
+	int count = atomic_read(count_ptr);
 
 	do {
 		if (packets > MAX_QUEUED_PACKETS - count)
 			return false;
-	} while (!atomic_try_cmpxchg(&queue->count, &count, count + packets));
+	} while (!atomic_try_cmpxchg(count_ptr, &count, count + packets));
 	PACKET_CB(skb)->queued = packets;
 	__wg_prev_queue_enqueue(queue, skb);
 	return true;
@@ -334,6 +371,7 @@ bool wg_prev_queue_enqueue(struct prev_queue *queue, struct sk_buff *skb, unsign
 
 struct sk_buff *wg_prev_queue_dequeue(struct prev_queue *queue)
 {
+	atomic_t *count_ptr = queue->shared_count ? queue->shared_count : &queue->count;
 	struct sk_buff *tail = queue->tail, *next = smp_load_acquire(&NEXT(tail));
 
 	if (tail == STUB(queue)) {
@@ -345,7 +383,7 @@ struct sk_buff *wg_prev_queue_dequeue(struct prev_queue *queue)
 	}
 	if (next) {
 		queue->tail = next;
-		atomic_sub(PACKET_CB(tail)->queued, &queue->count);
+		atomic_sub(PACKET_CB(tail)->queued, count_ptr);
 		return tail;
 	}
 	if (tail != READ_ONCE(queue->head))
@@ -354,7 +392,7 @@ struct sk_buff *wg_prev_queue_dequeue(struct prev_queue *queue)
 	next = smp_load_acquire(&NEXT(tail));
 	if (next) {
 		queue->tail = next;
-		atomic_sub(PACKET_CB(tail)->queued, &queue->count);
+		atomic_sub(PACKET_CB(tail)->queued, count_ptr);
 		return tail;
 	}
 	return NULL;

@@ -234,18 +234,26 @@ void wg_packet_send_keepalive(struct wg_peer *peer)
 	wg_packet_send_staged_packets(peer);
 }
 
-static void wg_packet_create_data_done(struct wg_peer *peer, struct sk_buff *first)
+static void wg_packet_create_data_done(struct wg_tx_shard *shard,
+				       struct sk_buff *first)
 {
+	struct wg_peer *peer = shard->peer;
 	struct sk_buff *skb, *next;
 	bool is_keepalive, data_sent = false;
 
 	wg_timers_any_authenticated_packet_traversal(peer);
 	wg_timers_any_authenticated_packet_sent(peer);
 	skb_list_walk_safe(first, skb, next) {
+		unsigned int skb_len = skb->len;
 		is_keepalive = skb->len == message_data_len(0);
 		if (likely(!wg_socket_send_skb_to_peer(peer, skb,
-				PACKET_CB(skb)->ds) && !is_keepalive))
-			data_sent = true;
+				PACKET_CB(skb)->ds))) {
+			u64_stats_update_begin(&shard->tx_bytes_syncp);
+			u64_stats_add(&shard->tx_bytes, skb_len);
+			u64_stats_update_end(&shard->tx_bytes_syncp);
+			if (!is_keepalive)
+				data_sent = true;
+		}
 	}
 
 	if (likely(data_sent))
@@ -256,19 +264,20 @@ static void wg_packet_create_data_done(struct wg_peer *peer, struct sk_buff *fir
 
 void wg_packet_tx_worker(struct work_struct *work)
 {
-	struct wg_peer *peer = container_of(work, struct wg_peer, transmit_packet_work);
+	struct wg_tx_shard *shard = container_of(work, struct wg_tx_shard, work);
+	struct wg_peer *peer = shard->peer;
 	struct noise_keypair *keypair;
 	enum packet_state state;
 	struct sk_buff *first;
 
-	while ((first = wg_prev_queue_peek(&peer->tx_queue)) != NULL &&
+	while ((first = wg_prev_queue_peek(&shard->queue)) != NULL &&
 	       (state = atomic_read_acquire(&PACKET_CB(first)->state)) !=
 		       PACKET_STATE_UNCRYPTED) {
-		wg_prev_queue_drop_peeked(&peer->tx_queue);
+		wg_prev_queue_drop_peeked(&shard->queue);
 		keypair = PACKET_CB(first)->keypair;
 
 		if (likely(state == PACKET_STATE_CRYPTED))
-			wg_packet_create_data_done(peer, first);
+			wg_packet_create_data_done(shard, first);
 		else {
 			DEV_STATS_ADD(peer->device->dev, tx_dropped,
 				      PACKET_CB(first)->queued);
@@ -313,6 +322,8 @@ void wg_packet_encrypt_worker(struct work_struct *work)
 static void wg_packet_create_data(struct wg_peer *peer, struct sk_buff *first)
 {
 	struct wg_device *wg = peer->device;
+	struct prev_queue *tx_queue =
+		&peer->tx_shards[PACKET_CB(first)->tx_shard].queue;
 	struct sk_buff *skb, *next;
 	unsigned int packets = 0;
 	int ret = -EINVAL;
@@ -324,7 +335,7 @@ static void wg_packet_create_data(struct wg_peer *peer, struct sk_buff *first)
 	if (unlikely(READ_ONCE(peer->is_dead)))
 		goto err;
 
-	ret = wg_queue_enqueue_per_device_and_peer(&wg->encrypt_queue, &peer->tx_queue, first,
+	ret = wg_queue_enqueue_per_device_and_peer(&wg->encrypt_queue, tx_queue, first,
 						   packets, wg->packet_crypt_wq, false);
 	if (unlikely(ret == -EPIPE))
 		wg_queue_enqueue_per_peer_tx(first, PACKET_STATE_DEAD);
@@ -353,6 +364,10 @@ void wg_packet_send_staged_packets(struct wg_peer *peer)
 	struct noise_keypair *keypair;
 	struct sk_buff_head packets;
 	struct sk_buff *skb;
+	struct sk_buff *shard_heads[WG_TX_MAX_SHARDS] = { };
+	struct sk_buff *shard_tails[WG_TX_MAX_SHARDS] = { };
+	unsigned int shard_packets[WG_TX_MAX_SHARDS] = { };
+	unsigned int shard_index, i;
 
 	/* Steal the current queue into our local one. */
 	__skb_queue_head_init(&packets);
@@ -391,10 +406,37 @@ void wg_packet_send_staged_packets(struct wg_peer *peer)
 			goto out_invalid;
 	}
 
-	packets.prev->next = NULL;
-	wg_peer_get(keypair->entry.peer);
-	PACKET_CB(packets.next)->keypair = keypair;
-	wg_packet_create_data(peer, packets.next);
+	while ((skb = __skb_dequeue(&packets)) != NULL) {
+		shard_index = skb->len ?
+			skb_get_hash(skb) & (peer->tx_shard_count - 1) : 0;
+		skb_mark_not_on_list(skb);
+		PACKET_CB(skb)->tx_shard = shard_index;
+		if (shard_tails[shard_index])
+			shard_tails[shard_index]->next = skb;
+		else
+			shard_heads[shard_index] = skb;
+		shard_tails[shard_index] = skb;
+		++shard_packets[shard_index];
+	}
+
+	for (i = 0; i < peer->tx_shard_count; ++i) {
+		struct noise_keypair *shard_keypair;
+
+		if (!shard_heads[i])
+			continue;
+		rcu_read_lock_bh();
+		shard_keypair = wg_noise_keypair_get(keypair);
+		rcu_read_unlock_bh();
+		if (unlikely(!shard_keypair)) {
+			DEV_STATS_ADD(peer->device->dev, tx_dropped, shard_packets[i]);
+			kfree_skb_list(shard_heads[i]);
+			continue;
+		}
+		PACKET_CB(shard_heads[i])->keypair = shard_keypair;
+		wg_peer_get(peer);
+		wg_packet_create_data(peer, shard_heads[i]);
+	}
+	wg_noise_keypair_put(keypair, false);
 	return;
 
 out_invalid:
