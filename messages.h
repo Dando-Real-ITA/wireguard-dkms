@@ -48,9 +48,15 @@ enum limits {
 	MAX_PEERS_PER_DEVICE = 1U << 20,
 	KEEPALIVE_TIMEOUT = 10,
 	MAX_TIMER_HANDSHAKES = 90 / REKEY_TIMEOUT,
-	MAX_QUEUED_INCOMING_HANDSHAKES = 4096, /* TODO: replace this with DQL */
-	MAX_STAGED_PACKETS = 128,
-	MAX_QUEUED_PACKETS = 1024 /* TODO: replace this with DQL */
+	MAX_QUEUED_INCOMING_HANDSHAKES = 65536, /* TODO: replace this with DQL */
+	INCOMING_HANDSHAKES_UNDER_LOAD = 512,
+	MAX_STAGED_PACKETS = 1024,
+	/* Per peer and direction, in packets. */
+	MAX_QUEUED_PACKETS = 65536, /* TODO: replace this with DQL */
+	/* Device encrypt/decrypt ring size, shared by all peers. 8x is the largest
+	 * ptr_ring on x86 (KMALLOC_MAX_SIZE / sizeof(void *)); clamped at init.
+	 */
+	MAX_QUEUED_PACKETS_DEVICE = 8 * MAX_QUEUED_PACKETS
 };
 
 enum message_type {

@@ -61,6 +61,7 @@ struct packet_cb {
 	struct noise_keypair *keypair;
 	atomic_t state;
 	u32 mtu;
+	u32 queued; /* packets accounted in the prev_queue for this entry */
 	u8 ds;
 };
 
@@ -159,7 +160,7 @@ static inline int wg_cpumask_next_online_batched(int *last_cpu, unsigned int *ba
 void wg_prev_queue_init(struct prev_queue *queue);
 
 /* Multi producer */
-bool wg_prev_queue_enqueue(struct prev_queue *queue, struct sk_buff *skb);
+bool wg_prev_queue_enqueue(struct prev_queue *queue, struct sk_buff *skb, unsigned int packets);
 
 /* Single consumer */
 struct sk_buff *wg_prev_queue_dequeue(struct prev_queue *queue);
@@ -181,7 +182,7 @@ static inline void wg_prev_queue_drop_peeked(struct prev_queue *queue)
 
 static inline int wg_queue_enqueue_per_device_and_peer(
 	struct crypt_queue *device_queue, struct prev_queue *peer_queue,
-	struct sk_buff *skb, struct workqueue_struct *wq, bool batch)
+	struct sk_buff *skb, unsigned int packets, struct workqueue_struct *wq, bool batch)
 {
 	int cpu;
 
@@ -189,7 +190,7 @@ static inline int wg_queue_enqueue_per_device_and_peer(
 	/* We first queue this up for the peer ingestion, but the consumer
 	 * will wait for the state to change to CRYPTED or DEAD before.
 	 */
-	if (unlikely(!wg_prev_queue_enqueue(peer_queue, skb)))
+	if (unlikely(!wg_prev_queue_enqueue(peer_queue, skb, packets)))
 		return -ENOSPC;
 
 	/* Then we queue it up in the device queue, which consumes the

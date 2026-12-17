@@ -307,6 +307,9 @@ static void wg_setup(struct net_device *dev)
 	wg->dev = dev;
 }
 
+#define WG_DEVICE_RING_SIZE \
+	min_t(unsigned long, MAX_QUEUED_PACKETS_DEVICE, KMALLOC_MAX_SIZE / sizeof(void *))
+
 static int wg_newlink(struct net_device *dev,
 		      struct rtnl_newlink_params *params,
 		      struct netlink_ext_ack *extack)
@@ -350,12 +353,12 @@ static int wg_newlink(struct net_device *dev,
 		goto err_destroy_handshake_send;
 
 	ret = wg_packet_queue_init(&wg->encrypt_queue, wg_packet_encrypt_worker,
-				   MAX_QUEUED_PACKETS);
+				   WG_DEVICE_RING_SIZE);
 	if (ret < 0)
 		goto err_destroy_packet_crypt;
 
 	ret = wg_packet_queue_init(&wg->decrypt_queue, wg_packet_decrypt_worker,
-				   MAX_QUEUED_PACKETS);
+				   WG_DEVICE_RING_SIZE);
 	if (ret < 0)
 		goto err_free_encrypt_queue;
 

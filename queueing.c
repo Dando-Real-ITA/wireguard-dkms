@@ -69,10 +69,18 @@ static void __wg_prev_queue_enqueue(struct prev_queue *queue, struct sk_buff *sk
 	WRITE_ONCE(NEXT(xchg_release(&queue->head, skb)), skb);
 }
 
-bool wg_prev_queue_enqueue(struct prev_queue *queue, struct sk_buff *skb)
+/* An entry is one skb on RX and a list of skbs on TX; count packets, so the
+ * limit bounds memory in both directions.
+ */
+bool wg_prev_queue_enqueue(struct prev_queue *queue, struct sk_buff *skb, unsigned int packets)
 {
-	if (!atomic_add_unless(&queue->count, 1, MAX_QUEUED_PACKETS))
-		return false;
+	int count = atomic_read(&queue->count);
+
+	do {
+		if (packets > MAX_QUEUED_PACKETS - count)
+			return false;
+	} while (!atomic_try_cmpxchg(&queue->count, &count, count + packets));
+	PACKET_CB(skb)->queued = packets;
 	__wg_prev_queue_enqueue(queue, skb);
 	return true;
 }
@@ -90,7 +98,7 @@ struct sk_buff *wg_prev_queue_dequeue(struct prev_queue *queue)
 	}
 	if (next) {
 		queue->tail = next;
-		atomic_dec(&queue->count);
+		atomic_sub(PACKET_CB(tail)->queued, &queue->count);
 		return tail;
 	}
 	if (tail != READ_ONCE(queue->head))
@@ -99,7 +107,7 @@ struct sk_buff *wg_prev_queue_dequeue(struct prev_queue *queue)
 	next = smp_load_acquire(&NEXT(tail));
 	if (next) {
 		queue->tail = next;
-		atomic_dec(&queue->count);
+		atomic_sub(PACKET_CB(tail)->queued, &queue->count);
 		return tail;
 	}
 	return NULL;
