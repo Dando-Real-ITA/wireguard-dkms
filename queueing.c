@@ -4,24 +4,156 @@
  */
 
 #include "queueing.h"
+#include <linux/init.h>
 #include <linux/skb_array.h>
+#include <linux/topology.h>
 
 struct multicore_worker __percpu *
 wg_packet_percpu_multicore_worker_alloc(work_func_t function, void *ptr)
 {
-	int cpu;
+	int cpu, i;
 	struct multicore_worker __percpu *worker = alloc_percpu(struct multicore_worker);
+	bool crypt_worker = function == wg_packet_encrypt_worker ||
+			    function == wg_packet_decrypt_worker;
 
 	if (!worker)
 		return NULL;
 
 	for_each_possible_cpu(cpu) {
-		per_cpu_ptr(worker, cpu)->ptr = ptr;
-		per_cpu_ptr(worker, cpu)->cpu = cpu;
-		INIT_WORK(&per_cpu_ptr(worker, cpu)->work, function);
+		struct multicore_worker *w = per_cpu_ptr(worker, cpu);
+
+		w->ptr = ptr;
+		w->cpu = cpu;
+		w->batch = NULL;
+		INIT_WORK(&w->work, function);
+	}
+	if (crypt_worker) {
+		for_each_possible_cpu(cpu) {
+			struct multicore_worker *w = per_cpu_ptr(worker, cpu);
+
+			w->batch = kmalloc_array_node(WG_CRYPT_CHUNK_PACKETS,
+						      sizeof(*w->batch), GFP_KERNEL,
+						      cpu_to_node(cpu));
+			if (w->batch)
+				continue;
+			for_each_possible_cpu(i)
+				kfree(per_cpu_ptr(worker, i)->batch);
+			free_percpu(worker);
+			return NULL;
+		}
 	}
 	return worker;
 }
+
+unsigned int wg_packet_consume_batch_bh(struct ptr_ring *ring,
+					struct sk_buff **batch, bool packet_weighted)
+{
+	unsigned int count = 0, packets = 0;
+	struct sk_buff *skb;
+
+	spin_lock_bh(&ring->consumer_lock);
+	while (count < WG_CRYPT_CHUNK_PACKETS) {
+		unsigned int queued;
+
+		skb = __ptr_ring_peek(ring);
+		if (!skb)
+			break;
+		queued = packet_weighted ? PACKET_CB(skb)->queued : 1;
+		if (count && queued > WG_CRYPT_CHUNK_PACKETS - packets)
+			break;
+		batch[count++] = skb;
+		packets += queued;
+		__ptr_ring_discard_one(ring);
+		if (packets >= WG_CRYPT_CHUNK_PACKETS)
+			break;
+	}
+	spin_unlock_bh(&ring->consumer_lock);
+
+	return count;
+}
+
+#ifdef DEBUG
+bool __init wg_packet_queue_batch_selftest(void)
+{
+	struct ptr_ring ring;
+	struct sk_buff *skbs, **batch;
+	unsigned int count, i;
+	bool ring_initialized = false, success = false;
+
+	skbs = kcalloc(WG_CRYPT_CHUNK_PACKETS + 2, sizeof(*skbs), GFP_KERNEL);
+	batch = kmalloc_array(WG_CRYPT_CHUNK_PACKETS, sizeof(*batch), GFP_KERNEL);
+	if (!skbs || !batch) {
+		pr_err("crypt queue batch self-test allocation: FAIL\n");
+		goto out;
+	}
+	if (ptr_ring_init(&ring, WG_CRYPT_CHUNK_PACKETS + 2, GFP_KERNEL)) {
+		pr_err("crypt queue batch self-test ring init: FAIL\n");
+		goto out;
+	}
+	ring_initialized = true;
+
+	for (i = 0; i < WG_CRYPT_CHUNK_PACKETS + 2; ++i) {
+		if (ptr_ring_produce_bh(&ring, &skbs[i])) {
+			pr_err("crypt queue batch self-test RX produce: FAIL\n");
+			goto out;
+		}
+	}
+	count = wg_packet_consume_batch_bh(&ring, batch, false);
+	if (count != WG_CRYPT_CHUNK_PACKETS) {
+		pr_err("crypt queue batch self-test RX chunk size: FAIL\n");
+		goto out;
+	}
+	for (i = 0; i < count; ++i) {
+		if (batch[i] != &skbs[i]) {
+			pr_err("crypt queue batch self-test RX order: FAIL\n");
+			goto out;
+		}
+	}
+	count = wg_packet_consume_batch_bh(&ring, batch, false);
+	if (count != 2 || batch[0] != &skbs[WG_CRYPT_CHUNK_PACKETS] ||
+	    batch[1] != &skbs[WG_CRYPT_CHUNK_PACKETS + 1] ||
+	    wg_packet_consume_batch_bh(&ring, batch, false)) {
+		pr_err("crypt queue batch self-test RX remainder: FAIL\n");
+		goto out;
+	}
+
+	PACKET_CB(&skbs[0])->queued = 64;
+	PACKET_CB(&skbs[1])->queued = 64;
+	PACKET_CB(&skbs[2])->queued = WG_CRYPT_CHUNK_PACKETS + 1;
+	PACKET_CB(&skbs[3])->queued = 1;
+	for (i = 0; i < 4; ++i) {
+		if (ptr_ring_produce_bh(&ring, &skbs[i])) {
+			pr_err("crypt queue batch self-test TX produce: FAIL\n");
+			goto out;
+		}
+	}
+	count = wg_packet_consume_batch_bh(&ring, batch, true);
+	if (count != 2 || batch[0] != &skbs[0] || batch[1] != &skbs[1]) {
+		pr_err("crypt queue batch self-test TX weighted boundary: FAIL\n");
+		goto out;
+	}
+	count = wg_packet_consume_batch_bh(&ring, batch, true);
+	if (count != 1 || batch[0] != &skbs[2]) {
+		pr_err("crypt queue batch self-test TX oversized entry: FAIL\n");
+		goto out;
+	}
+	count = wg_packet_consume_batch_bh(&ring, batch, true);
+	if (count != 1 || batch[0] != &skbs[3] ||
+	    wg_packet_consume_batch_bh(&ring, batch, true)) {
+		pr_err("crypt queue batch self-test TX remainder: FAIL\n");
+		goto out;
+	}
+
+	success = true;
+	pr_info("crypt queue batch self-tests: pass\n");
+out:
+	if (ring_initialized)
+		ptr_ring_cleanup(&ring, NULL);
+	kfree(batch);
+	kfree(skbs);
+	return success;
+}
+#endif
 
 /* Rings of CPUs that were offline at init have size 0: always empty, produce
  * fails with -ENOSPC (overflow moves on), and cleanup is a no-op.
@@ -102,6 +234,12 @@ err:
 
 void wg_packet_queue_free(struct crypt_queue *queue, bool purge)
 {
+	unsigned int cpu;
+
+	if (queue->worker) {
+		for_each_possible_cpu(cpu)
+			kfree(per_cpu_ptr(queue->worker, cpu)->batch);
+	}
 	free_percpu(queue->worker);
 	wg_packet_queue_free_rings(queue, purge);
 }

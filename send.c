@@ -286,24 +286,29 @@ void wg_packet_tx_worker(struct work_struct *work)
 
 void wg_packet_encrypt_worker(struct work_struct *work)
 {
+	struct multicore_worker *worker = container_of(work, struct multicore_worker, work);
 	struct ptr_ring *ring = wg_crypt_queue_worker_ring(work);
-	struct sk_buff *first, *skb, *next;
+	struct sk_buff **batch = worker->batch;
+	unsigned int count, i;
 
-	while ((first = ptr_ring_consume_bh(ring)) != NULL) {
-		enum packet_state state = PACKET_STATE_CRYPTED;
+	while ((count = wg_packet_consume_batch_bh(ring, batch, true)) != 0) {
+		for (i = 0; i < count; ++i) {
+			struct sk_buff *first = batch[i], *skb, *next;
+			enum packet_state state = PACKET_STATE_CRYPTED;
 
-		skb_list_walk_safe(first, skb, next) {
-			if (likely(encrypt_packet(skb,
-					PACKET_CB(first)->keypair))) {
-				wg_reset_packet(skb, true);
-			} else {
-				state = PACKET_STATE_DEAD;
-				break;
+			skb_list_walk_safe(first, skb, next) {
+				if (likely(encrypt_packet(skb,
+						PACKET_CB(first)->keypair))) {
+					wg_reset_packet(skb, true);
+				} else {
+					state = PACKET_STATE_DEAD;
+					break;
+				}
 			}
+			wg_queue_enqueue_per_peer_tx(first, state);
+			if (need_resched())
+				cond_resched();
 		}
-		wg_queue_enqueue_per_peer_tx(first, state);
-		if (need_resched())
-			cond_resched();
 	}
 }
 

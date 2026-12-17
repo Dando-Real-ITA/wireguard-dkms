@@ -18,6 +18,7 @@ struct wg_peer;
 struct multicore_worker;
 struct crypt_queue;
 struct prev_queue;
+struct ptr_ring;
 struct sk_buff;
 
 /* queueing.c APIs: */
@@ -26,6 +27,8 @@ int wg_packet_queue_init(struct crypt_queue *queue, work_func_t function,
 void wg_packet_queue_free(struct crypt_queue *queue, bool purge);
 struct multicore_worker __percpu *
 wg_packet_percpu_multicore_worker_alloc(work_func_t function, void *ptr);
+unsigned int wg_packet_consume_batch_bh(struct ptr_ring *ring,
+					struct sk_buff **batch, bool packet_weighted);
 
 /* receive.c APIs: */
 void wg_packet_receive(struct wg_device *wg, struct sk_buff *skb);
@@ -129,15 +132,20 @@ static inline int wg_cpumask_next_online(int *last_cpu)
 	return cpu;
 }
 
-enum { WG_RX_CRYPT_BATCH = 2048, WG_TX_CRYPT_BATCH = 1, WG_CRYPT_RING_OVERFLOW = 3 };
+enum {
+	WG_RX_CRYPT_BATCH = 2048,
+	WG_TX_CRYPT_BATCH = 128,
+	WG_CRYPT_CHUNK_PACKETS = 128,
+	WG_CRYPT_RING_OVERFLOW = 3
+};
 
 /* Picks the CPU, and so the per-CPU ring, for the next crypt job.
  * Fast path: while the last CPU's ring is empty its worker keeps up, so all
  * jobs stay on that one CPU, with no extra wakeups and hot caches.
- * Once its ring backs up, stay for at most batch_max more jobs, then move to
- * the next online CPU, spreading load. Keeping a target for a batch matters on
- * RX: waking an idle worker on another CPU costs an IPI, and paying that per
- * packet saturates the CPU of the single RSS queue a peer's outer flow lands
+ * Once its ring backs up, keep using it until the batch counter reaches
+ * batch_max, then move to the next online CPU. Keeping a target for a batch
+ * matters on RX: waking an idle worker on another CPU costs an IPI, and paying
+ * that per packet saturates the CPU of the single RSS queue a peer's outer flow lands
  * on; later queue_work_on() calls find the work pending or running.
  * RX also skips the calling CPU, which is busy with softirq work; decryption
  * queued there runs late and stalls the in-order per-peer queue behind it.
@@ -279,6 +287,7 @@ static inline void wg_queue_enqueue_per_peer_rx(struct sk_buff *skb, enum packet
 
 #ifdef DEBUG
 bool wg_packet_counter_selftest(void);
+bool wg_packet_queue_batch_selftest(void);
 #endif
 
 #endif /* _WG_QUEUEING_H */

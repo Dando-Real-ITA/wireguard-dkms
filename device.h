@@ -24,6 +24,7 @@ struct wg_device;
 struct multicore_worker {
 	void *ptr;
 	struct work_struct work;
+	struct sk_buff **batch;
 	unsigned int cpu;
 };
 
