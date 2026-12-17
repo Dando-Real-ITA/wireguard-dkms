@@ -24,10 +24,13 @@ struct wg_device;
 struct multicore_worker {
 	void *ptr;
 	struct work_struct work;
+	unsigned int cpu;
 };
 
 struct crypt_queue {
-	struct ptr_ring ring;
+	/* One ring per CPU id, owned by that CPU's worker, or a single shared ring. */
+	struct ptr_ring *rings;
+	unsigned int nr_rings;
 	struct multicore_worker __percpu *worker;
 	int last_cpu;
 	unsigned int batch;

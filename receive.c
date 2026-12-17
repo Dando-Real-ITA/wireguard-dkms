@@ -215,7 +215,7 @@ void wg_packet_handshake_receive_worker(struct work_struct *work)
 	struct wg_device *wg = container_of(queue, struct wg_device, handshake_queue);
 	struct sk_buff *skb;
 
-	while ((skb = ptr_ring_consume_bh(&queue->ring)) != NULL) {
+	while ((skb = ptr_ring_consume_bh(&queue->rings[0])) != NULL) {
 		wg_receive_handshake_packet(wg, skb);
 		dev_kfree_skb(skb);
 		atomic_dec(&wg->handshake_queue_len);
@@ -497,11 +497,10 @@ next:
 
 void wg_packet_decrypt_worker(struct work_struct *work)
 {
-	struct crypt_queue *queue = container_of(work, struct multicore_worker,
-						 work)->ptr;
+	struct ptr_ring *ring = wg_crypt_queue_worker_ring(work);
 	struct sk_buff *skb;
 
-	while ((skb = ptr_ring_consume_bh(&queue->ring)) != NULL) {
+	while ((skb = ptr_ring_consume_bh(ring)) != NULL) {
 		enum packet_state state =
 			likely(decrypt_packet(skb, PACKET_CB(skb)->keypair)) ?
 				PACKET_STATE_CRYPTED : PACKET_STATE_DEAD;
@@ -559,12 +558,12 @@ void wg_packet_receive(struct wg_device *wg, struct sk_buff *skb)
 		if (unlikely(!rng_is_initialized()))
 			goto drop;
 		if (atomic_read(&wg->handshake_queue_len) > MAX_QUEUED_INCOMING_HANDSHAKES / 2) {
-			if (spin_trylock_bh(&wg->handshake_queue.ring.producer_lock)) {
-				ret = __ptr_ring_produce(&wg->handshake_queue.ring, skb);
-				spin_unlock_bh(&wg->handshake_queue.ring.producer_lock);
+			if (spin_trylock_bh(&wg->handshake_queue.rings[0].producer_lock)) {
+				ret = __ptr_ring_produce(&wg->handshake_queue.rings[0], skb);
+				spin_unlock_bh(&wg->handshake_queue.rings[0].producer_lock);
 			}
 		} else
-			ret = ptr_ring_produce_bh(&wg->handshake_queue.ring, skb);
+			ret = ptr_ring_produce_bh(&wg->handshake_queue.rings[0], skb);
 		if (ret) {
 	drop:
 			net_dbg_skb_ratelimited("%s: Dropping handshake packet from %pISpfsc\n",

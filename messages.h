@@ -53,10 +53,10 @@ enum limits {
 	MAX_STAGED_PACKETS = 1024,
 	/* Per peer and direction, in packets. */
 	MAX_QUEUED_PACKETS = 65536, /* TODO: replace this with DQL */
-	/* Device encrypt/decrypt ring size, shared by all peers. 8x is the largest
-	 * ptr_ring on x86 (KMALLOC_MAX_SIZE / sizeof(void *)); clamped at init.
+	/* Device encrypt/decrypt capacity, shared by all peers and split into one
+	 * ring per CPU.
 	 */
-	MAX_QUEUED_PACKETS_DEVICE = 8 * MAX_QUEUED_PACKETS
+	MAX_QUEUED_PACKETS_DEVICE = 32 * MAX_QUEUED_PACKETS
 };
 
 enum message_type {

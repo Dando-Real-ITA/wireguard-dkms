@@ -127,7 +127,7 @@ static int wg_stop(struct net_device *dev)
 		wg_noise_reset_last_sent_handshake(&peer->last_sent_handshake);
 	}
 	mutex_unlock(&wg->device_update_lock);
-	while ((skb = ptr_ring_consume(&wg->handshake_queue.ring)) != NULL)
+	while ((skb = ptr_ring_consume(&wg->handshake_queue.rings[0])) != NULL)
 		kfree_skb(skb);
 	atomic_set(&wg->handshake_queue_len, 0);
 	wg_socket_reinit(wg, NULL, NULL);
@@ -307,9 +307,6 @@ static void wg_setup(struct net_device *dev)
 	wg->dev = dev;
 }
 
-#define WG_DEVICE_RING_SIZE \
-	min_t(unsigned long, MAX_QUEUED_PACKETS_DEVICE, KMALLOC_MAX_SIZE / sizeof(void *))
-
 static int wg_newlink(struct net_device *dev,
 		      struct rtnl_newlink_params *params,
 		      struct netlink_ext_ack *extack)
@@ -353,17 +350,17 @@ static int wg_newlink(struct net_device *dev,
 		goto err_destroy_handshake_send;
 
 	ret = wg_packet_queue_init(&wg->encrypt_queue, wg_packet_encrypt_worker,
-				   WG_DEVICE_RING_SIZE);
+				   MAX_QUEUED_PACKETS_DEVICE, true);
 	if (ret < 0)
 		goto err_destroy_packet_crypt;
 
 	ret = wg_packet_queue_init(&wg->decrypt_queue, wg_packet_decrypt_worker,
-				   WG_DEVICE_RING_SIZE);
+				   MAX_QUEUED_PACKETS_DEVICE, true);
 	if (ret < 0)
 		goto err_free_encrypt_queue;
 
 	ret = wg_packet_queue_init(&wg->handshake_queue, wg_packet_handshake_receive_worker,
-				   MAX_QUEUED_INCOMING_HANDSHAKES);
+				   MAX_QUEUED_INCOMING_HANDSHAKES, false);
 	if (ret < 0)
 		goto err_free_decrypt_queue;
 

@@ -17,34 +17,93 @@ wg_packet_percpu_multicore_worker_alloc(work_func_t function, void *ptr)
 
 	for_each_possible_cpu(cpu) {
 		per_cpu_ptr(worker, cpu)->ptr = ptr;
+		per_cpu_ptr(worker, cpu)->cpu = cpu;
 		INIT_WORK(&per_cpu_ptr(worker, cpu)->work, function);
 	}
 	return worker;
 }
 
-int wg_packet_queue_init(struct crypt_queue *queue, work_func_t function,
-			 unsigned int len)
+/* Rings of CPUs that were offline at init have size 0: always empty, produce
+ * fails with -ENOSPC (overflow moves on), and cleanup is a no-op.
+ */
+static void wg_packet_queue_free_rings(struct crypt_queue *queue, bool purge)
 {
-	int ret;
+	unsigned int i;
+
+	for (i = 0; i < queue->nr_rings; ++i) {
+		WARN_ON(!purge && !__ptr_ring_empty(&queue->rings[i]));
+		ptr_ring_cleanup(&queue->rings[i], purge ? __skb_array_destroy_skb : NULL);
+	}
+	kfree(queue->rings);
+	queue->rings = NULL;
+}
+
+struct wg_ring_init_args {
+	struct ptr_ring *ring;
+	unsigned int size;
+};
+
+static long wg_ring_init_fn(void *ptr)
+{
+	struct wg_ring_init_args *args = ptr;
+
+	return ptr_ring_init(args->ring, args->size, GFP_KERNEL);
+}
+
+enum { WG_MIN_PER_CPU_RING = MAX_QUEUED_PACKETS / 8 };
+
+/* With per_cpu, len is the total capacity, split over one ring per CPU online
+ * now; those CPUs are assumed to stay online. Each ring is allocated by a worker
+ * on its CPU, so it lands on that CPU's NUMA node.
+ */
+int wg_packet_queue_init(struct crypt_queue *queue, work_func_t function,
+			 unsigned int len, bool per_cpu)
+{
+	const unsigned int max_ring = KMALLOC_MAX_SIZE / sizeof(void *);
+	struct wg_ring_init_args args;
+	unsigned int cpu;
+	long ret;
 
 	memset(queue, 0, sizeof(*queue));
 	queue->last_cpu = -1;
-	ret = ptr_ring_init(&queue->ring, len, GFP_KERNEL);
-	if (ret)
-		return ret;
+	queue->nr_rings = per_cpu ? nr_cpu_ids : 1;
+	queue->rings = kcalloc(queue->nr_rings, sizeof(*queue->rings), GFP_KERNEL);
+	if (!queue->rings)
+		return -ENOMEM;
+	if (per_cpu) {
+		for_each_possible_cpu(cpu) {
+			spin_lock_init(&queue->rings[cpu].producer_lock);
+			spin_lock_init(&queue->rings[cpu].consumer_lock);
+		}
+		args.size = clamp_t(unsigned int, DIV_ROUND_UP(len, num_online_cpus()),
+				    WG_MIN_PER_CPU_RING, max_ring);
+		for_each_online_cpu(cpu) {
+			args.ring = &queue->rings[cpu];
+			ret = work_on_cpu(cpu, wg_ring_init_fn, &args);
+			if (ret)
+				goto err;
+		}
+	} else {
+		ret = ptr_ring_init(&queue->rings[0], len, GFP_KERNEL);
+		if (ret)
+			goto err;
+	}
 	queue->worker = wg_packet_percpu_multicore_worker_alloc(function, queue);
 	if (!queue->worker) {
-		ptr_ring_cleanup(&queue->ring, NULL);
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto err;
 	}
 	return 0;
+
+err:
+	wg_packet_queue_free_rings(queue, false);
+	return ret;
 }
 
 void wg_packet_queue_free(struct crypt_queue *queue, bool purge)
 {
 	free_percpu(queue->worker);
-	WARN_ON(!purge && !__ptr_ring_empty(&queue->ring));
-	ptr_ring_cleanup(&queue->ring, purge ? __skb_array_destroy_skb : NULL);
+	wg_packet_queue_free_rings(queue, purge);
 }
 
 #define NEXT(skb) ((skb)->prev)
