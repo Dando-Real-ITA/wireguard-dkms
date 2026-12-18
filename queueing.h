@@ -61,6 +61,7 @@ enum packet_state {
 
 struct packet_cb {
 	u64 nonce;
+	u64 tx_seq;
 	struct noise_keypair *keypair;
 	atomic_t state;
 	u32 mtu;
@@ -299,6 +300,7 @@ static inline void wg_queue_enqueue_per_peer_rx(struct sk_buff *skb, enum packet
 #ifdef DEBUG
 bool wg_packet_counter_selftest(void);
 bool wg_packet_queue_batch_selftest(void);
+bool wg_packet_tx_sequence_selftest(void);
 #endif
 
 #endif /* _WG_QUEUEING_H */

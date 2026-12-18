@@ -53,6 +53,8 @@ enum limits {
 	MAX_STAGED_PACKETS = 1024,
 	/* Per peer and direction, in packets. */
 	MAX_QUEUED_PACKETS = 65536, /* TODO: replace this with DQL */
+	/* Keep local TX counter distance inside the modded replay window. */
+	MAX_INFLIGHT_PACKETS = 120000,
 	/* Device encrypt/decrypt capacity, shared by all peers and split into one
 	 * ring per CPU.
 	 */

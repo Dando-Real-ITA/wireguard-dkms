@@ -13,10 +13,84 @@
 
 #include <linux/uio.h>
 #include <linux/inetdevice.h>
+#include <linux/init.h>
 #include <linux/socket.h>
 #include <net/ip_tunnels.h>
 #include <net/udp.h>
 #include <net/sock.h>
+
+static u64 wg_peer_tx_seq_oldest(struct wg_peer *peer)
+{
+	u64 oldest = peer->tx_seq_next;
+	unsigned int i;
+
+	for (i = 0; i < peer->tx_shard_count; ++i) {
+		struct wg_tx_shard *shard = &peer->tx_shards[i];
+
+		if (shard->tx_seq_pending && shard->tx_seq_oldest < oldest)
+			oldest = shard->tx_seq_oldest;
+	}
+	return oldest;
+}
+
+static bool wg_peer_tx_seq_can_assign(struct wg_peer *peer, unsigned int packets)
+{
+	u64 outstanding = peer->tx_seq_next - wg_peer_tx_seq_oldest(peer);
+
+	/* Keep completed fast-shard packets in the distance until the oldest
+	 * pending shard advances.
+	 */
+	return outstanding <= MAX_INFLIGHT_PACKETS &&
+	       packets <= MAX_INFLIGHT_PACKETS - outstanding;
+}
+
+static void wg_packet_tx_sequence_complete(struct wg_tx_shard *shard)
+{
+	struct wg_peer *peer = shard->peer;
+	struct sk_buff *next;
+
+	spin_lock_bh(&peer->tx_seq_lock);
+	next = wg_prev_queue_peek(&shard->queue);
+	if (next)
+		shard->tx_seq_oldest = PACKET_CB(next)->tx_seq;
+	else
+		shard->tx_seq_pending = false;
+	spin_unlock_bh(&peer->tx_seq_lock);
+}
+
+#ifdef DEBUG
+bool __init wg_packet_tx_sequence_selftest(void)
+{
+	struct wg_tx_shard shards[2] = { };
+	struct wg_peer *peer;
+
+	peer = kzalloc(sizeof(*peer), GFP_KERNEL);
+	if (!peer) {
+		pr_err("TX counter-distance self-test allocation: FAIL\n");
+		return false;
+	}
+	peer->tx_shards = shards;
+	peer->tx_shard_count = ARRAY_SIZE(shards);
+	peer->tx_seq_next = MAX_INFLIGHT_PACKETS - 1;
+	shards[0].tx_seq_pending = true;
+	shards[0].tx_seq_oldest = 0;
+	shards[1].tx_seq_pending = true;
+	shards[1].tx_seq_oldest = 100;
+	if (!wg_peer_tx_seq_can_assign(peer, 1) ||
+	    wg_peer_tx_seq_can_assign(peer, 2))
+		goto fail;
+
+	shards[0].tx_seq_pending = false;
+	if (!wg_peer_tx_seq_can_assign(peer, 2))
+		goto fail;
+	kfree(peer);
+	return true;
+fail:
+	kfree(peer);
+	pr_err("TX counter-distance self-test: FAIL\n");
+	return false;
+}
+#endif
 
 static void wg_packet_send_handshake_initiation(struct wg_peer *peer)
 {
@@ -284,6 +358,7 @@ void wg_packet_tx_worker(struct work_struct *work)
 			kfree_skb_list(first);
 		}
 
+		wg_packet_tx_sequence_complete(shard);
 		wg_noise_keypair_put(keypair, false);
 		wg_peer_put(peer);
 		if (need_resched())
@@ -319,7 +394,7 @@ void wg_packet_encrypt_worker(struct work_struct *work)
 	}
 }
 
-static void wg_packet_create_data(struct wg_peer *peer, struct sk_buff *first)
+static bool wg_packet_create_data(struct wg_peer *peer, struct sk_buff *first)
 {
 	struct wg_device *wg = peer->device;
 	struct prev_queue *tx_queue =
@@ -342,12 +417,13 @@ static void wg_packet_create_data(struct wg_peer *peer, struct sk_buff *first)
 err:
 	rcu_read_unlock_bh();
 	if (likely(!ret || ret == -EPIPE))
-		return;
+		return true;
 	if (ret == -ENOSPC)
 		DEV_STATS_ADD(wg->dev, tx_dropped, packets);
 	wg_noise_keypair_put(PACKET_CB(first)->keypair, false);
 	wg_peer_put(peer);
 	kfree_skb_list(first);
+	return false;
 }
 
 void wg_packet_purge_staged_packets(struct wg_peer *peer)
@@ -367,7 +443,7 @@ void wg_packet_send_staged_packets(struct wg_peer *peer)
 	struct sk_buff *shard_heads[WG_TX_MAX_SHARDS] = { };
 	struct sk_buff *shard_tails[WG_TX_MAX_SHARDS] = { };
 	unsigned int shard_packets[WG_TX_MAX_SHARDS] = { };
-	unsigned int shard_index, i;
+	unsigned int shard_index, i, packet_count;
 
 	/* Steal the current queue into our local one. */
 	__skb_queue_head_init(&packets);
@@ -390,6 +466,16 @@ void wg_packet_send_staged_packets(struct wg_peer *peer)
 					      REJECT_AFTER_TIME)))
 		goto out_invalid;
 
+	packet_count = skb_queue_len(&packets);
+	spin_lock_bh(&peer->tx_seq_lock);
+	if (unlikely(!wg_peer_tx_seq_can_assign(peer, packet_count))) {
+		spin_unlock_bh(&peer->tx_seq_lock);
+		DEV_STATS_ADD(peer->device->dev, tx_dropped, packet_count);
+		__skb_queue_purge(&packets);
+		wg_noise_keypair_put(keypair, false);
+		return;
+	}
+
 	/* After we know we have a somewhat valid key, we now try to assign
 	 * nonces to all of the packets in the queue. If we can't assign nonces
 	 * for all of them, we just consider it a failure and wait for the next
@@ -403,7 +489,7 @@ void wg_packet_send_staged_packets(struct wg_peer *peer)
 		PACKET_CB(skb)->nonce =
 				atomic64_inc_return(&keypair->sending_counter) - 1;
 		if (unlikely(PACKET_CB(skb)->nonce >= REJECT_AFTER_MESSAGES))
-			goto out_invalid;
+			goto out_invalid_locked;
 	}
 
 	while ((skb = __skb_dequeue(&packets)) != NULL) {
@@ -411,6 +497,7 @@ void wg_packet_send_staged_packets(struct wg_peer *peer)
 			skb_get_hash(skb) & (peer->tx_shard_count - 1) : 0;
 		skb_mark_not_on_list(skb);
 		PACKET_CB(skb)->tx_shard = shard_index;
+		PACKET_CB(skb)->tx_seq = peer->tx_seq_next++;
 		if (shard_tails[shard_index])
 			shard_tails[shard_index]->next = skb;
 		else
@@ -421,9 +508,11 @@ void wg_packet_send_staged_packets(struct wg_peer *peer)
 
 	for (i = 0; i < peer->tx_shard_count; ++i) {
 		struct noise_keypair *shard_keypair;
+		u64 shard_first_seq;
 
 		if (!shard_heads[i])
 			continue;
+		shard_first_seq = PACKET_CB(shard_heads[i])->tx_seq;
 		rcu_read_lock_bh();
 		shard_keypair = wg_noise_keypair_get(keypair);
 		rcu_read_unlock_bh();
@@ -434,11 +523,21 @@ void wg_packet_send_staged_packets(struct wg_peer *peer)
 		}
 		PACKET_CB(shard_heads[i])->keypair = shard_keypair;
 		wg_peer_get(peer);
-		wg_packet_create_data(peer, shard_heads[i]);
+		if (wg_packet_create_data(peer, shard_heads[i])) {
+			struct wg_tx_shard *shard = &peer->tx_shards[i];
+
+			if (!shard->tx_seq_pending) {
+				shard->tx_seq_oldest = shard_first_seq;
+				shard->tx_seq_pending = true;
+			}
+		}
 	}
+	spin_unlock_bh(&peer->tx_seq_lock);
 	wg_noise_keypair_put(keypair, false);
 	return;
 
+out_invalid_locked:
+	spin_unlock_bh(&peer->tx_seq_lock);
 out_invalid:
 	WRITE_ONCE(keypair->sending.is_valid, false);
 out_nokey:

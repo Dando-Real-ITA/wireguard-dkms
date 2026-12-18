@@ -29,6 +29,9 @@ struct wg_tx_shard {
 	struct prev_queue queue;
 	struct work_struct work;
 	unsigned int cpu;
+	/* Oldest local TX sequence still queued or being sent on this shard. */
+	u64 tx_seq_oldest;
+	bool tx_seq_pending;
 	struct u64_stats_sync tx_bytes_syncp;
 	u64_stats_t tx_bytes;
 };
@@ -54,6 +57,8 @@ struct wg_peer {
 	struct wg_tx_shard *tx_shards;
 	unsigned int tx_shard_count;
 	atomic_t tx_queue_count;
+	spinlock_t tx_seq_lock;
+	u64 tx_seq_next;
 	struct prev_queue rx_queue;
 	struct sk_buff_head staged_packet_queue;
 	bool is_dead;
