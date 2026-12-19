@@ -321,7 +321,7 @@ static void wg_packet_create_data_done(struct wg_tx_shard *shard,
 		unsigned int skb_len = skb->len;
 		is_keepalive = skb->len == message_data_len(0);
 		if (likely(!wg_socket_send_skb_to_peer(peer, skb,
-				PACKET_CB(skb)->ds))) {
+				PACKET_CB(skb)->ds, !is_keepalive))) {
 			u64_stats_update_begin(&shard->tx_bytes_syncp);
 			u64_stats_add(&shard->tx_bytes, skb_len);
 			u64_stats_update_end(&shard->tx_bytes_syncp);

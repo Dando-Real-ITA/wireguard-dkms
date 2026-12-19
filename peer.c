@@ -9,6 +9,7 @@
 #include "timers.h"
 #include "peerlookup.h"
 #include "noise.h"
+#include "socket.h"
 
 #include <linux/kref.h>
 #include <linux/lockdep.h>
@@ -43,8 +44,22 @@ struct wg_peer *wg_peer_create(struct wg_device *wg,
 				  sizeof(*peer->tx_shards), GFP_KERNEL);
 	if (unlikely(!peer->tx_shards))
 		goto err;
-	if (unlikely(dst_cache_init(&peer->endpoint_cache, GFP_KERNEL)))
+	peer->endpoint_cache_count = wg_socket_src_port_count();
+	peer->endpoint_caches = kcalloc(peer->endpoint_cache_count,
+					sizeof(*peer->endpoint_caches), GFP_KERNEL);
+	if (unlikely(!peer->endpoint_caches))
 		goto err_shards;
+	spin_lock_init(&peer->endpoint_cache_lock);
+	peer->endpoint_caches[0] = kzalloc(sizeof(**peer->endpoint_caches),
+					   GFP_KERNEL);
+	if (unlikely(!peer->endpoint_caches[0]))
+		goto err_endpoint_caches;
+	ret = dst_cache_init(peer->endpoint_caches[0], GFP_KERNEL);
+	if (unlikely(ret)) {
+		kfree(peer->endpoint_caches[0]);
+		peer->endpoint_caches[0] = NULL;
+		goto err_endpoint_caches;
+	}
 
 	peer->device = wg;
 	wg_noise_handshake_init(&peer->handshake, &wg->static_identity,
@@ -92,6 +107,10 @@ err_shards:
 err:
 	kmem_cache_free(peer_cache, peer);
 	return ERR_PTR(ret);
+
+err_endpoint_caches:
+	kfree(peer->endpoint_caches);
+	goto err_shards;
 }
 
 struct wg_peer *wg_peer_get_maybe_zero(struct wg_peer *peer)
@@ -216,7 +235,13 @@ static void rcu_release(struct rcu_head *rcu)
 	struct wg_peer *peer = container_of(rcu, struct wg_peer, rcu);
 	unsigned int i;
 
-	dst_cache_destroy(&peer->endpoint_cache);
+	for (i = 0; i < peer->endpoint_cache_count; ++i) {
+		if (!peer->endpoint_caches[i])
+			continue;
+		dst_cache_destroy(peer->endpoint_caches[i]);
+		kfree(peer->endpoint_caches[i]);
+	}
+	kfree(peer->endpoint_caches);
 	for (i = 0; i < peer->tx_shard_count; ++i)
 		WARN_ON(wg_prev_queue_peek(&peer->tx_shards[i].queue));
 	WARN_ON(wg_prev_queue_peek(&peer->rx_queue));

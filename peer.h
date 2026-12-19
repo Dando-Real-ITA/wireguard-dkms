@@ -64,7 +64,9 @@ struct wg_peer {
 	bool is_dead;
 	struct noise_keypairs keypairs;
 	struct endpoint endpoint;
-	struct dst_cache endpoint_cache;
+	struct dst_cache **endpoint_caches;
+	unsigned int endpoint_cache_count;
+	spinlock_t endpoint_cache_lock;
 	rwlock_t endpoint_lock;
 	struct noise_handshake handshake;
 	atomic64_t last_sent_handshake;

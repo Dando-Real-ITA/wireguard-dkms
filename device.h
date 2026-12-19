@@ -20,6 +20,17 @@
 #include <linux/ptr_ring.h>
 
 struct wg_device;
+struct sock;
+
+enum {
+	WG_MAX_SRC_PORTS = 64
+};
+
+struct wg_socket_pool {
+	unsigned int count;
+	struct sock *sock4[WG_MAX_SRC_PORTS];
+	struct sock *sock6[WG_MAX_SRC_PORTS];
+};
 
 struct multicore_worker {
 	void *ptr;
@@ -51,7 +62,7 @@ struct prev_queue {
 struct wg_device {
 	struct net_device *dev;
 	struct crypt_queue encrypt_queue, decrypt_queue, handshake_queue;
-	struct sock __rcu *sock4, *sock6;
+	struct wg_socket_pool __rcu *socket_pool;
 	struct net __rcu *creating_net;
 	struct noise_static_identity static_identity;
 	struct workqueue_struct *packet_crypt_wq,*handshake_receive_wq, *handshake_send_wq;

@@ -130,7 +130,7 @@ static int wg_stop(struct net_device *dev)
 	while ((skb = ptr_ring_consume(&wg->handshake_queue.rings[0])) != NULL)
 		kfree_skb(skb);
 	atomic_set(&wg->handshake_queue_len, 0);
-	wg_socket_reinit(wg, NULL, NULL);
+	wg_socket_reinit(wg, NULL);
 	return 0;
 }
 
@@ -252,7 +252,7 @@ static void wg_destruct(struct net_device *dev)
 	mutex_lock(&wg->device_update_lock);
 	rcu_assign_pointer(wg->creating_net, NULL);
 	wg->incoming_port = 0;
-	wg_socket_reinit(wg, NULL, NULL);
+	wg_socket_reinit(wg, NULL);
 	/* The final references are cleared in the below calls to destroy_workqueue. */
 	wg_peer_remove_all(wg);
 	destroy_workqueue(wg->handshake_receive_wq);
@@ -425,7 +425,7 @@ static void __net_exit wg_netns_exit_rtnl(struct net *net, struct list_head *dev
 			netif_carrier_off(wg->dev);
 			mutex_lock(&wg->device_update_lock);
 			rcu_assign_pointer(wg->creating_net, NULL);
-			wg_socket_reinit(wg, NULL, NULL);
+			wg_socket_reinit(wg, NULL);
 			list_for_each_entry(peer, &wg->peer_list, peer_list)
 				wg_socket_clear_peer_endpoint_src(peer);
 			mutex_unlock(&wg->device_update_lock);

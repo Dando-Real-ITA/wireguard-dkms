@@ -81,3 +81,50 @@ The receive replay window holds 131,008 packet counters on 64-bit systems and
 131,040 on 32-bit systems. Its bitmap uses 16 KiB per keypair, or up to 48 KiB
 per peer while previous, current, and next keypairs coexist. Keypair allocation
 uses `kvzalloc` to avoid requiring one large contiguous physical allocation.
+
+## Per-Flow UDP Source Ports
+
+The module sends each inner data flow from one stable UDP source port, selected
+from a pool of 64 ports by default. This works for both IPv4 and IPv6 outer
+endpoints. When IPv6 is enabled, each pool entry uses the same port number for
+its IPv4 and IPv6 sockets. Varying the source port lets the receiving NIC's RSS
+and network ECMP spread a single peer's flows across queues and paths while
+preserving per-flow ordering. Handshakes, cookies, and keepalives use the
+configured listen port; data packets continue to target the peer's endpoint
+port. The outer source IP remains selected by the normal route and endpoint
+logic. The wire format is unchanged, so stock peers remain interoperable; this
+parameter controls only this module's outbound data.
+
+Set the module parameter at load time to adjust or disable the pool:
+
+```sh
+sudo modprobe wireguard src_ports=1
+```
+
+`src_ports` accepts powers of two from 1 to 64 and defaults to 64. A value of 1
+restores single-source-port behavior. The parameter is read-only after module
+load. Additional source ports are kernel-assigned ephemeral ports, so
+firewall/conntrack policy and NAT devices must allow their associated flows.
+
+For RSS to spread traffic by source port, the receiving NIC must include UDP
+ports in its hash. Use `-n` to inspect and `-N` to configure the hash, if the NIC
+and driver support it. Choose `udp4` or `udp6` based on the **outer** endpoint
+address family, not the IP version inside the tunnel. Replace `eth0` with the
+interface that receives the encrypted UDP traffic:
+
+```sh
+ethtool -n eth0 rx-flow-hash udp4
+ethtool -n eth0 rx-flow-hash udp6
+
+sudo ethtool -N eth0 rx-flow-hash udp4 sdfn
+sudo ethtool -N eth0 rx-flow-hash udp6 sdfn
+```
+
+`sdfn` selects the source and destination IP addresses and both UDP ports.
+IPv6 data packets also carry an outer flow label derived from the inner flow
+hash.
+
+Authenticated handshakes update the peer endpoint port. Authenticated data can
+update a roaming peer's source IP, but does not change the endpoint port when
+the IP is unchanged. Therefore, a same-IP NAT port rebind is learned at the
+next handshake rather than from data packets.

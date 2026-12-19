@@ -14,6 +14,8 @@
 #include <linux/if_vlan.h>
 #include <linux/if_ether.h>
 #include <linux/inetdevice.h>
+#include <linux/log2.h>
+#include <linux/module.h>
 #include <linux/version.h>
 #include <net/udp_tunnel.h>
 #include <net/ipv6.h>
@@ -23,8 +25,77 @@
 #define UTS_UBUNTU_RELEASE_ABI 0
 #endif
 
+static unsigned int src_ports = WG_MAX_SRC_PORTS;
+
+static int set_src_ports(const char *val, const struct kernel_param *kp)
+{
+	unsigned int count;
+	int ret = kstrtouint(val, 0, &count);
+
+	if (ret)
+		return ret;
+	if (!count || count > WG_MAX_SRC_PORTS || !is_power_of_2(count))
+		return -EINVAL;
+	*(unsigned int *)kp->arg = count;
+	return 0;
+}
+
+static const struct kernel_param_ops src_ports_ops = {
+	.set = set_src_ports,
+	.get = param_get_uint
+};
+module_param_cb(src_ports, &src_ports_ops, &src_ports, 0444);
+MODULE_PARM_DESC(src_ports,
+		 "Number of per-flow UDP source ports (power of two, 1..64; default 64)");
+
+unsigned int wg_socket_src_port_count(void)
+{
+	return READ_ONCE(src_ports);
+}
+
+static struct dst_cache *peer_endpoint_cache(struct wg_peer *peer,
+					      unsigned int port_index)
+{
+	struct dst_cache *cache, *new_cache;
+	int ret = -ENOMEM;
+
+	if (port_index >= peer->endpoint_cache_count)
+		return NULL;
+	cache = READ_ONCE(peer->endpoint_caches[port_index]);
+	if (cache)
+		return cache;
+
+	new_cache = kzalloc(sizeof(*new_cache), GFP_ATOMIC);
+	if (!new_cache)
+		goto err;
+	ret = dst_cache_init(new_cache, GFP_ATOMIC);
+	if (ret) {
+		kfree(new_cache);
+		goto err;
+	}
+
+	spin_lock_bh(&peer->endpoint_cache_lock);
+	cache = peer->endpoint_caches[port_index];
+	if (!cache) {
+		WRITE_ONCE(peer->endpoint_caches[port_index], new_cache);
+		cache = new_cache;
+		new_cache = NULL;
+	}
+	spin_unlock_bh(&peer->endpoint_cache_lock);
+	if (new_cache) {
+		dst_cache_destroy(new_cache);
+		kfree(new_cache);
+	}
+	return cache;
+err:
+	net_dbg_ratelimited("%s: Unable to initialize route cache for source port bucket %u, error %d\n",
+			    peer->device->dev->name, port_index, ret);
+	return NULL;
+}
+
 static int send4(struct wg_device *wg, struct sk_buff *skb,
-		 struct endpoint *endpoint, u8 ds, struct dst_cache *cache)
+		 struct endpoint *endpoint, u8 ds, struct sock *sock,
+		 struct dst_cache *cache)
 {
 	struct flowi4 fl = {
 		.saddr = endpoint->src4.s_addr,
@@ -34,15 +105,11 @@ static int send4(struct wg_device *wg, struct sk_buff *skb,
 		.flowi4_proto = IPPROTO_UDP
 	};
 	struct rtable *rt = NULL;
-	struct sock *sock;
 	int ret = 0;
 
 	skb_mark_not_on_list(skb);
 	skb->dev = wg->dev;
 	skb->mark = wg->fwmark;
-
-	rcu_read_lock_bh();
-	sock = rcu_dereference_bh(wg->sock4);
 
 	if (unlikely(!sock)) {
 		ret = -ENONET;
@@ -96,12 +163,12 @@ static int send4(struct wg_device *wg, struct sk_buff *skb,
 err:
 	kfree_skb(skb);
 out:
-	rcu_read_unlock_bh();
 	return ret;
 }
 
 static int send6(struct wg_device *wg, struct sk_buff *skb,
-		 struct endpoint *endpoint, u8 ds, struct dst_cache *cache)
+		 struct endpoint *endpoint, u8 ds, struct sock *sock,
+		 struct dst_cache *cache, bool is_data)
 {
 #if IS_ENABLED(CONFIG_IPV6)
 	struct flowi6 fl = {
@@ -113,16 +180,13 @@ static int send6(struct wg_device *wg, struct sk_buff *skb,
 		.flowi6_proto = IPPROTO_UDP
 		/* TODO: addr->sin6_flowinfo */
 	};
+	__be32 flowlabel = 0;
 	struct dst_entry *dst = NULL;
-	struct sock *sock;
 	int ret = 0;
 
 	skb_mark_not_on_list(skb);
 	skb->dev = wg->dev;
 	skb->mark = wg->fwmark;
-
-	rcu_read_lock_bh();
-	sock = rcu_dereference_bh(wg->sock6);
 
 	if (unlikely(!sock)) {
 		ret = -ENONET;
@@ -130,6 +194,9 @@ static int send6(struct wg_device *wg, struct sk_buff *skb,
 	}
 
 	fl.fl6_sport = inet_sk(sock)->inet_sport;
+	if (is_data)
+		flowlabel = (__force __be32)rol32(skb_get_hash(skb), 16) &
+			    IPV6_FLOWLABEL_MASK;
 
 	if (cache)
 		dst = dst_cache_get_ip6(cache, &fl.saddr);
@@ -155,14 +222,13 @@ static int send6(struct wg_device *wg, struct sk_buff *skb,
 
 	skb->ignore_df = 1;
 	udp_tunnel6_xmit_skb(dst, sock, skb, skb->dev, &fl.saddr, &fl.daddr, ds,
-			     ip6_dst_hoplimit(dst), 0, fl.fl6_sport,
+			     ip6_dst_hoplimit(dst), flowlabel, fl.fl6_sport,
 			     fl.fl6_dport, false, 0);
 	goto out;
 
 err:
 	kfree_skb(skb);
 out:
-	rcu_read_unlock_bh();
 	return ret;
 #else
 	kfree_skb(skb);
@@ -170,19 +236,37 @@ out:
 #endif
 }
 
-int wg_socket_send_skb_to_peer(struct wg_peer *peer, struct sk_buff *skb, u8 ds)
+int wg_socket_send_skb_to_peer(struct wg_peer *peer, struct sk_buff *skb, u8 ds,
+			       bool is_data)
 {
+	struct wg_device *wg = peer->device;
+	struct wg_socket_pool *pool;
+	struct dst_cache *cache;
+	unsigned int port_index;
+	struct sock *sock;
 	int ret = -EAFNOSUPPORT;
 
 	read_lock_bh(&peer->endpoint_lock);
-	if (peer->endpoint.addr.sa_family == AF_INET)
-		ret = send4(peer->device, skb, &peer->endpoint, ds,
-			    &peer->endpoint_cache);
-	else if (peer->endpoint.addr.sa_family == AF_INET6)
-		ret = send6(peer->device, skb, &peer->endpoint, ds,
-			    &peer->endpoint_cache);
-	else
+	rcu_read_lock_bh();
+	pool = rcu_dereference_bh(wg->socket_pool);
+	if (unlikely(!pool)) {
+		ret = -ENONET;
 		dev_kfree_skb(skb);
+		goto out;
+	}
+	port_index = is_data ? skb_get_hash(skb) & (pool->count - 1) : 0;
+	cache = peer_endpoint_cache(peer, port_index);
+	if (peer->endpoint.addr.sa_family == AF_INET) {
+		sock = pool->sock4[port_index];
+		ret = send4(wg, skb, &peer->endpoint, ds, sock, cache);
+	} else if (peer->endpoint.addr.sa_family == AF_INET6) {
+		sock = pool->sock6[port_index];
+		ret = send6(wg, skb, &peer->endpoint, ds, sock, cache, is_data);
+	} else {
+		dev_kfree_skb(skb);
+	}
+out:
+	rcu_read_unlock_bh();
 	read_unlock_bh(&peer->endpoint_lock);
 
 	return ret;
@@ -200,7 +284,7 @@ int wg_socket_send_buffer_to_peer(struct wg_peer *peer, void *buffer,
 	skb_reserve(skb, SKB_HEADER_LEN);
 	skb_set_inner_network_header(skb, 0);
 	skb_put_data(skb, buffer, len);
-	ret = wg_socket_send_skb_to_peer(peer, skb, ds);
+	ret = wg_socket_send_skb_to_peer(peer, skb, ds, false);
 	if (likely(!ret))
 		atomic64_add(len, &peer->control_tx_bytes);
 	return ret;
@@ -213,6 +297,7 @@ int wg_socket_send_buffer_as_reply_to_skb(struct wg_device *wg,
 	int ret = 0;
 	struct sk_buff *skb;
 	struct endpoint endpoint;
+	struct wg_socket_pool *pool;
 
 	if (unlikely(!in_skb))
 		return -EINVAL;
@@ -227,13 +312,18 @@ int wg_socket_send_buffer_as_reply_to_skb(struct wg_device *wg,
 	skb_set_inner_network_header(skb, 0);
 	skb_put_data(skb, buffer, len);
 
+	rcu_read_lock_bh();
+	pool = rcu_dereference_bh(wg->socket_pool);
 	if (endpoint.addr.sa_family == AF_INET)
-		ret = send4(wg, skb, &endpoint, 0, NULL);
+		ret = send4(wg, skb, &endpoint, 0,
+			    pool ? pool->sock4[0] : NULL, NULL);
 	else if (endpoint.addr.sa_family == AF_INET6)
-		ret = send6(wg, skb, &endpoint, 0, NULL);
+		ret = send6(wg, skb, &endpoint, 0,
+			    pool ? pool->sock6[0] : NULL, NULL, false);
 	/* No other possibilities if the endpoint is valid, which it is,
 	 * as we checked above.
 	 */
+	rcu_read_unlock_bh();
 
 	return ret;
 }
@@ -276,6 +366,44 @@ static bool endpoint_eq(const struct endpoint *a, const struct endpoint *b)
 	       unlikely(!a->addr.sa_family && !b->addr.sa_family);
 }
 
+static bool endpoint_same_ip(const struct endpoint *a, const struct endpoint *b)
+{
+	return (a->addr.sa_family == AF_INET && b->addr.sa_family == AF_INET &&
+		a->addr4.sin_addr.s_addr == b->addr4.sin_addr.s_addr) ||
+	       (a->addr.sa_family == AF_INET6 &&
+		b->addr.sa_family == AF_INET6 &&
+		ipv6_addr_equal(&a->addr6.sin6_addr, &b->addr6.sin6_addr) &&
+		a->addr6.sin6_scope_id == b->addr6.sin6_scope_id);
+}
+
+static bool endpoint_data_eq(const struct endpoint *a, const struct endpoint *b)
+{
+	if (endpoint_same_ip(a, b)) {
+		if (a->addr.sa_family == AF_INET)
+			return a->src4.s_addr == b->src4.s_addr &&
+			       a->src_if4 == b->src_if4;
+		return ipv6_addr_equal(&a->src6, &b->src6);
+	}
+	return unlikely(!a->addr.sa_family && !b->addr.sa_family);
+}
+
+static void reset_endpoint_caches(struct wg_peer *peer, bool now)
+{
+	unsigned int i;
+
+	for (i = 0; i < peer->endpoint_cache_count; ++i) {
+		struct dst_cache *cache =
+			READ_ONCE(peer->endpoint_caches[i]);
+
+		if (!cache)
+			continue;
+		if (now)
+			dst_cache_reset_now(cache);
+		else
+			dst_cache_reset(cache);
+	}
+}
+
 void wg_socket_set_peer_endpoint(struct wg_peer *peer,
 				 const struct endpoint *endpoint)
 {
@@ -297,8 +425,43 @@ void wg_socket_set_peer_endpoint(struct wg_peer *peer,
 	} else {
 		goto out;
 	}
-	dst_cache_reset(&peer->endpoint_cache);
+	reset_endpoint_caches(peer, false);
 out:
+	write_unlock_bh(&peer->endpoint_lock);
+}
+
+void wg_socket_set_peer_endpoint_from_data(struct wg_peer *peer,
+					   const struct endpoint *endpoint)
+{
+	if (endpoint_data_eq(endpoint, &peer->endpoint))
+		return;
+	write_lock_bh(&peer->endpoint_lock);
+	if (endpoint_same_ip(endpoint, &peer->endpoint)) {
+		if (endpoint->addr.sa_family == AF_INET) {
+			__be16 port = peer->endpoint.addr4.sin_port;
+
+			peer->endpoint.addr4 = endpoint->addr4;
+			peer->endpoint.addr4.sin_port = port;
+			peer->endpoint.src4 = endpoint->src4;
+			peer->endpoint.src_if4 = endpoint->src_if4;
+		} else if (IS_ENABLED(CONFIG_IPV6) &&
+			   endpoint->addr.sa_family == AF_INET6) {
+			__be16 port = peer->endpoint.addr6.sin6_port;
+
+			peer->endpoint.addr6 = endpoint->addr6;
+			peer->endpoint.addr6.sin6_port = port;
+			peer->endpoint.src6 = endpoint->src6;
+		}
+	} else if (endpoint->addr.sa_family == AF_INET) {
+		peer->endpoint.addr4 = endpoint->addr4;
+		peer->endpoint.src4 = endpoint->src4;
+		peer->endpoint.src_if4 = endpoint->src_if4;
+	} else if (IS_ENABLED(CONFIG_IPV6) &&
+		   endpoint->addr.sa_family == AF_INET6) {
+		peer->endpoint.addr6 = endpoint->addr6;
+		peer->endpoint.src6 = endpoint->src6;
+	}
+	reset_endpoint_caches(peer, false);
 	write_unlock_bh(&peer->endpoint_lock);
 }
 
@@ -315,7 +478,7 @@ void wg_socket_clear_peer_endpoint_src(struct wg_peer *peer)
 {
 	write_lock_bh(&peer->endpoint_lock);
 	memset(&peer->endpoint.src6, 0, sizeof(peer->endpoint.src6));
-	dst_cache_reset_now(&peer->endpoint_cache);
+	reset_endpoint_caches(peer, true);
 	write_unlock_bh(&peer->endpoint_lock);
 }
 
@@ -356,16 +519,12 @@ static void set_sock_opts(struct socket *sock)
 	sk_set_memalloc(sock->sk);
 }
 
-int wg_socket_init(struct wg_device *wg, u16 port)
+static int create_socket_pair(struct wg_device *wg, struct net *net, u16 port,
+			      struct udp_tunnel_sock_cfg *cfg,
+			      struct sock **sock4, struct sock **sock6)
 {
-	struct net *net;
-	int ret;
-	struct udp_tunnel_sock_cfg cfg = {
-		.sk_user_data = wg,
-		.encap_type = 1,
-		.encap_rcv = wg_receive
-	};
 	struct socket *new4 = NULL, *new6 = NULL;
+	int ret;
 	struct udp_port_cfg port4 = {
 		.family = AF_INET,
 		.local_ip.s_addr = htonl(INADDR_ANY),
@@ -381,7 +540,75 @@ int wg_socket_init(struct wg_device *wg, u16 port)
 		.use_udp6_rx_checksums = true,
 		.ipv6_v6only = true
 	};
+
+retry:
 #endif
+	*sock4 = NULL;
+	*sock6 = NULL;
+	new4 = NULL;
+	new6 = NULL;
+	ret = udp_sock_create(net, &port4, &new4);
+	if (ret < 0) {
+		pr_err("%s: Could not create IPv4 socket\n", wg->dev->name);
+		return ret;
+	}
+	set_sock_opts(new4);
+	#if UTS_UBUNTU_RELEASE_ABI < 38
+	setup_udp_tunnel_sock(net, new4, cfg);
+	#else
+	setup_udp_tunnel_sock(net, new4->sk, cfg);
+	#endif
+
+#if IS_ENABLED(CONFIG_IPV6)
+	if (ipv6_mod_enabled()) {
+		port6.local_udp_port = inet_sk(new4->sk)->inet_sport;
+		ret = udp_sock_create(net, &port6, &new6);
+		if (ret < 0) {
+			sock_free(new4->sk);
+			if (ret == -EADDRINUSE && !port && retries++ < 100)
+				goto retry;
+			pr_err("%s: Could not create IPv6 socket\n",
+			       wg->dev->name);
+			return ret;
+		}
+		set_sock_opts(new6);
+		#if UTS_UBUNTU_RELEASE_ABI < 38
+		setup_udp_tunnel_sock(net, new6, cfg);
+		#else
+		setup_udp_tunnel_sock(net, new6->sk, cfg);
+		#endif
+	}
+#endif
+
+	*sock4 = new4->sk;
+	*sock6 = new6 ? new6->sk : NULL;
+	return 0;
+}
+
+static void socket_pool_free(struct wg_socket_pool *pool)
+{
+	unsigned int i;
+
+	if (!pool)
+		return;
+	for (i = 0; i < pool->count; ++i) {
+		sock_free(pool->sock4[i]);
+		sock_free(pool->sock6[i]);
+	}
+	kfree(pool);
+}
+
+int wg_socket_init(struct wg_device *wg, u16 port)
+{
+	struct net *net;
+	struct wg_socket_pool *pool;
+	unsigned int i;
+	int ret;
+	struct udp_tunnel_sock_cfg cfg = {
+		.sk_user_data = wg,
+		.encap_type = 1,
+		.encap_rcv = wg_receive
+	};
 
 	rcu_read_lock();
 	net = rcu_dereference(wg->creating_net);
@@ -390,70 +617,42 @@ int wg_socket_init(struct wg_device *wg, u16 port)
 	if (unlikely(!net))
 		return -ENONET;
 
-#if IS_ENABLED(CONFIG_IPV6)
-retry:
-#endif
-
-	ret = udp_sock_create(net, &port4, &new4);
-	if (ret < 0) {
-		pr_err("%s: Could not create IPv4 socket\n", wg->dev->name);
-		goto out;
+	pool = kzalloc(sizeof(*pool), GFP_KERNEL);
+	if (!pool) {
+		ret = -ENOMEM;
+		goto out_net;
 	}
-	set_sock_opts(new4);
-	#if UTS_UBUNTU_RELEASE_ABI < 38
-	setup_udp_tunnel_sock(net, new4, &cfg);
-	#else
-	setup_udp_tunnel_sock(net, new4->sk, &cfg);
-	#endif
-
-#if IS_ENABLED(CONFIG_IPV6)
-	if (ipv6_mod_enabled()) {
-		port6.local_udp_port = inet_sk(new4->sk)->inet_sport;
-		ret = udp_sock_create(net, &port6, &new6);
-		if (ret < 0) {
-			#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 1, 5)
-			udp_tunnel_sock_release(new4);
-			#else
-			udp_tunnel_sock_release(new4->sk);
-			#endif
-			if (ret == -EADDRINUSE && !port && retries++ < 100)
-				goto retry;
-			pr_err("%s: Could not create IPv6 socket\n",
-			       wg->dev->name);
-			goto out;
-		}
-		set_sock_opts(new6);
-		#if UTS_UBUNTU_RELEASE_ABI < 38
-		setup_udp_tunnel_sock(net, new6, &cfg);
-		#else
-		setup_udp_tunnel_sock(net, new6->sk, &cfg);
-		#endif
+	pool->count = wg_socket_src_port_count();
+	for (i = 0; i < pool->count; ++i) {
+		ret = create_socket_pair(wg, net, i ? 0 : port, &cfg,
+					 &pool->sock4[i], &pool->sock6[i]);
+		if (ret < 0)
+			goto out_pool;
 	}
-#endif
-
-	wg_socket_reinit(wg, new4->sk, new6 ? new6->sk : NULL);
+	wg_socket_reinit(wg, pool);
+	pool = NULL;
 	ret = 0;
-out:
+	goto out_net;
+
+out_pool:
+	socket_pool_free(pool);
+out_net:
 	put_net(net);
 	return ret;
 }
 
-void wg_socket_reinit(struct wg_device *wg, struct sock *new4,
-		      struct sock *new6)
+void wg_socket_reinit(struct wg_device *wg, struct wg_socket_pool *new_pool)
 {
-	struct sock *old4, *old6;
+	struct wg_socket_pool *old_pool;
 
 	mutex_lock(&wg->socket_update_lock);
-	old4 = rcu_dereference_protected(wg->sock4,
+	old_pool = rcu_dereference_protected(wg->socket_pool,
 				lockdep_is_held(&wg->socket_update_lock));
-	old6 = rcu_dereference_protected(wg->sock6,
-				lockdep_is_held(&wg->socket_update_lock));
-	rcu_assign_pointer(wg->sock4, new4);
-	rcu_assign_pointer(wg->sock6, new6);
-	if (new4)
-		wg->incoming_port = ntohs(inet_sk(new4)->inet_sport);
+	rcu_assign_pointer(wg->socket_pool, new_pool);
+	if (new_pool)
+		wg->incoming_port =
+			ntohs(inet_sk(new_pool->sock4[0])->inet_sport);
 	mutex_unlock(&wg->socket_update_lock);
 	synchronize_net();
-	sock_free(old4);
-	sock_free(old6);
+	socket_pool_free(old_pool);
 }

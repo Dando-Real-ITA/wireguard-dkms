@@ -349,7 +349,7 @@ static void wg_packet_consume_data_done(struct wg_peer *peer,
 	struct net_device *dev = peer->device->dev;
 	unsigned int len, len_before_trim;
 
-	wg_socket_set_peer_endpoint(peer, endpoint);
+	wg_socket_set_peer_endpoint_from_data(peer, endpoint);
 
 	if (unlikely(wg_noise_received_with_keypair(&peer->keypairs,
 						    PACKET_CB(skb)->keypair))) {
