@@ -143,3 +143,6 @@ flow, but not an earlier packet with the same outer flow hash. To protect
 WireGuard's replay window when shards progress at different rates, packets
 more than half a replay window ahead of the oldest queued packet for that
 keypair are dropped and counted in `rx_dropped`.
+Ready packets using the same keypair are replay-checked in bounded groups, so
+normal batches amortize replay-counter lock acquisition across packets while
+retaining individual accept/reject decisions.

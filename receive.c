@@ -496,69 +496,106 @@ static bool wg_packet_rx_counter_distance_safe(u64 floor, u64 nonce)
 	       nonce - floor <= COUNTER_WINDOW_SIZE / 2;
 }
 
-static bool wg_packet_rx_counter_validate(struct wg_peer *peer,
-					  struct sk_buff *skb)
-{
-	struct noise_keypair *keypair = PACKET_CB(skb)->keypair;
-	struct noise_replay_counter *counter = &keypair->receiving_counter;
-	u64 nonce = PACKET_CB(skb)->nonce;
-	unsigned int retry;
+#define WG_RX_REPLAY_BATCH_MAX 64
 
-	for (retry = 0; retry < 4; ++retry) {
+static u64 wg_packet_rx_counter_batch_floor(struct sk_buff **batch,
+					    unsigned int count)
+{
+	u64 floor = U64_MAX;
+	unsigned int i;
+
+	for (i = 0; i < count; ++i)
+		floor = min(floor, PACKET_CB(batch[i])->nonce);
+	return floor;
+}
+
+static unsigned int wg_packet_rx_counter_validate_batch(
+	struct wg_peer *peer, struct sk_buff **batch, bool *valid,
+	unsigned int count)
+{
+	struct noise_keypair *keypair = PACKET_CB(batch[0])->keypair;
+	struct noise_replay_counter *counter = &keypair->receiving_counter;
+	unsigned int i = 0, retry = 0;
+
+	while (i < count) {
 		u64 floor, generation;
 
 		spin_lock(&counter->lock);
 		floor = counter->pending_floor;
-		generation = counter->pending_generation;
-		if (wg_packet_rx_counter_distance_safe(floor, nonce)) {
-			bool valid = __counter_validate(counter, nonce);
-
+		if (!wg_packet_rx_counter_distance_safe(
+			    floor, PACKET_CB(batch[i])->nonce)) {
+			generation = counter->pending_generation;
 			spin_unlock(&counter->lock);
-			return valid;
+
+			floor = wg_packet_rx_pending_floor(peer, keypair);
+			spin_lock(&counter->lock);
+			if (generation != counter->pending_generation) {
+				spin_unlock(&counter->lock);
+				if (++retry < 4)
+					continue;
+
+				spin_lock(&counter->lock);
+				floor = counter->pending_floor;
+				if (!wg_packet_rx_counter_distance_safe(
+					    floor, PACKET_CB(batch[i])->nonce)) {
+					if (floor == wg_packet_rx_counter_batch_floor(
+							     batch, i)) {
+						spin_unlock(&counter->lock);
+						return i;
+					}
+					valid[i++] = false;
+					spin_unlock(&counter->lock);
+					retry = 0;
+					continue;
+				}
+			} else {
+				counter->pending_floor = floor;
+				if (!wg_packet_rx_counter_distance_safe(
+					    floor, PACKET_CB(batch[i])->nonce)) {
+					if (floor == wg_packet_rx_counter_batch_floor(
+							     batch, i)) {
+						spin_unlock(&counter->lock);
+						return i;
+					}
+					valid[i++] = false;
+					spin_unlock(&counter->lock);
+					retry = 0;
+					continue;
+				}
+			}
 		}
+
+		do {
+			valid[i] = __counter_validate(
+				counter, PACKET_CB(batch[i])->nonce);
+			++i;
+		} while (i < count &&
+			 wg_packet_rx_counter_distance_safe(
+				 counter->pending_floor,
+				 PACKET_CB(batch[i])->nonce));
 		spin_unlock(&counter->lock);
-
-		floor = wg_packet_rx_pending_floor(peer, keypair);
-		spin_lock(&counter->lock);
-		if (generation != counter->pending_generation) {
-			spin_unlock(&counter->lock);
-			continue;
-		}
-		counter->pending_floor = floor;
-		if (!wg_packet_rx_counter_distance_safe(floor, nonce)) {
-			spin_unlock(&counter->lock);
-			return false;
-		}
-		{
-			bool valid = __counter_validate(counter, nonce);
-
-			spin_unlock(&counter->lock);
-			return valid;
-		}
+		retry = 0;
 	}
-	spin_lock(&counter->lock);
-	if (wg_packet_rx_counter_distance_safe(counter->pending_floor, nonce)) {
-		bool valid = __counter_validate(counter, nonce);
-
-		spin_unlock(&counter->lock);
-		return valid;
-	}
-	spin_unlock(&counter->lock);
-	return false;
+	return count;
 }
 
-static struct sk_buff *wg_packet_rx_dequeue_ready(struct wg_peer *peer,
-						   struct wg_rx_shard *shard,
-						   bool *counter_valid)
+static unsigned int wg_packet_rx_dequeue_ready(struct wg_peer *peer,
+					       struct wg_rx_shard *shard,
+					       struct sk_buff **batch,
+					       bool *counter_valid,
+					       unsigned int limit)
 {
 	u32 blocked_hashes[WG_MAX_SRC_PORTS];
-	unsigned int blocked_count = 0;
+	unsigned int blocked_count = 0, batch_count = 0, i;
 	bool blocked_overflow = false;
-	struct sk_buff *skb, *selected = NULL;
-	enum packet_state state = PACKET_STATE_DEAD;
+	struct sk_buff *skb;
+	struct noise_keypair *keypair = NULL;
+	enum packet_state state;
 	bool single_shard;
 
-	*counter_valid = false;
+	if (!limit)
+		return 0;
+
 retry:
 	single_shard = smp_load_acquire(&peer->rx_shard_count) == 1;
 	if (single_shard) {
@@ -571,11 +608,10 @@ retry:
 
 	spin_lock(&shard->queue.lock);
 	skb_queue_walk(&shard->queue, skb) {
-		unsigned int i;
-
 		state = atomic_read_acquire(&PACKET_CB(skb)->state);
 		if (state == PACKET_STATE_DEAD) {
-			selected = skb;
+			if (!batch_count)
+				batch[batch_count++] = skb;
 			break;
 		}
 		if (state == PACKET_STATE_UNCRYPTED) {
@@ -598,34 +634,46 @@ retry:
 			if (blocked_hashes[i] == PACKET_CB(skb)->rx_flow_hash)
 				break;
 		}
-		if (i == blocked_count) {
-			selected = skb;
+		if (i != blocked_count)
+			continue;
+		if (!batch_count)
+			keypair = PACKET_CB(skb)->keypair;
+		else if (PACKET_CB(skb)->keypair != keypair)
 			break;
-		}
+		batch[batch_count++] = skb;
+		if (batch_count >= limit)
+			break;
 	}
 	spin_unlock(&shard->queue.lock);
 
-	if (!selected) {
+	if (!batch_count) {
 		if (single_shard)
 			spin_unlock_bh(&peer->rx_queue_lock);
-		return NULL;
+		return 0;
 	}
 
-	if (selected && state == PACKET_STATE_CRYPTED) {
-		if (wg_packet_rx_counter_validate(peer, selected)) {
-			*counter_valid = true;
-		} else {
-			DEV_STATS_INC(peer->device->dev, rx_dropped);
+	state = atomic_read_acquire(&PACKET_CB(batch[0])->state);
+	if (state == PACKET_STATE_CRYPTED) {
+		batch_count = wg_packet_rx_counter_validate_batch(
+			peer, batch, counter_valid, batch_count);
+		for (i = 0; i < batch_count; ++i) {
+			if (!counter_valid[i])
+				DEV_STATS_INC(peer->device->dev, rx_dropped);
 		}
+	} else {
+		counter_valid[0] = false;
 	}
+
 	spin_lock(&shard->queue.lock);
-	__skb_unlink(selected, &shard->queue);
+	for (i = 0; i < batch_count; ++i) {
+		__skb_unlink(batch[i], &shard->queue);
+		atomic_dec(&peer->rx_queue_count);
+		atomic_inc(&peer->rx_active);
+	}
 	spin_unlock(&shard->queue.lock);
-	atomic_dec(&peer->rx_queue_count);
-	atomic_inc(&peer->rx_active);
 	if (single_shard)
 		spin_unlock_bh(&peer->rx_queue_lock);
-	return selected;
+	return batch_count;
 }
 
 #ifdef DEBUG
@@ -633,9 +681,12 @@ bool __init wg_packet_rx_selftest(void)
 {
 	struct wg_peer *peer;
 	struct noise_keypair *keypair;
-	struct sk_buff *head, *same_flow, *other_flow, *skb = NULL;
+	struct sk_buff *head, *same_flow, *other_flow;
 	struct sk_buff *head_expected, *same_flow_expected, *other_flow_expected;
-	bool counter_valid, success = false;
+	struct sk_buff *batch[3];
+	bool counter_valid[ARRAY_SIZE(batch)];
+	unsigned int batch_count = 0, validated_count, i;
+	bool success = false;
 
 	if (wg_packet_rx_counter_distance_safe(0, COUNTER_WINDOW_SIZE / 2 + 1) ||
 	    !wg_packet_rx_counter_distance_safe(0, COUNTER_WINDOW_SIZE / 2) ||
@@ -657,9 +708,29 @@ bool __init wg_packet_rx_selftest(void)
 
 	peer->rx_shard_count = 1;
 	peer->rx_shard0.peer = peer;
-	atomic_set(&peer->rx_queue_count, 3);
+	atomic_set(&peer->rx_queue_count, 0);
 	atomic_set(&peer->rx_active, 0);
 	spin_lock_init(&keypair->receiving_counter.lock);
+	keypair->receiving_counter.pending_floor = 0;
+
+	batch[0] = head;
+	batch[1] = same_flow;
+	batch[2] = other_flow;
+	for (i = 0; i < ARRAY_SIZE(batch); ++i) {
+		PACKET_CB(batch[i])->keypair = keypair;
+		PACKET_CB(batch[i])->nonce = COUNTER_WINDOW_SIZE + i;
+	}
+	PACKET_CB(batch[2])->nonce = COUNTER_WINDOW_SIZE;
+	validated_count = wg_packet_rx_counter_validate_batch(
+		peer, batch, counter_valid, ARRAY_SIZE(batch));
+	if (validated_count != ARRAY_SIZE(batch) || !counter_valid[0] ||
+	    !counter_valid[1] || counter_valid[2])
+		goto out;
+	batch_count = 0;
+
+	memset(keypair->receiving_counter.backtrack, 0,
+	       sizeof(keypair->receiving_counter.backtrack));
+	keypair->receiving_counter.counter = 0;
 	keypair->receiving_counter.pending_floor = 0;
 
 #define RX_TEST_PACKET(_skb, _nonce, _hash, _state) do { \
@@ -673,37 +744,38 @@ bool __init wg_packet_rx_selftest(void)
 	RX_TEST_PACKET(same_flow, 1, 0x11, PACKET_STATE_CRYPTED);
 	RX_TEST_PACKET(other_flow, 2, 0x22, PACKET_STATE_CRYPTED);
 #undef RX_TEST_PACKET
+	atomic_set(&peer->rx_queue_count, 3);
 	head_expected = head;
 	same_flow_expected = same_flow;
 	other_flow_expected = other_flow;
 	head = same_flow = other_flow = NULL;
 
-	skb = wg_packet_rx_dequeue_ready(peer, &peer->rx_shard0,
-					 &counter_valid);
-	if (skb != other_flow_expected || !counter_valid)
+	batch_count = wg_packet_rx_dequeue_ready(
+		peer, &peer->rx_shard0, batch, counter_valid,
+		ARRAY_SIZE(batch));
+	if (batch_count != 1 || batch[0] != other_flow_expected ||
+	    !counter_valid[0])
 		goto out;
 	atomic_dec(&peer->rx_active);
-	dev_kfree_skb(skb);
-	skb = NULL;
-	if (wg_packet_rx_dequeue_ready(peer, &peer->rx_shard0,
-				       &counter_valid))
+	dev_kfree_skb(batch[0]);
+	batch_count = 0;
+	if (wg_packet_rx_dequeue_ready(peer, &peer->rx_shard0, batch,
+				       counter_valid, ARRAY_SIZE(batch)))
 		goto out;
 
 	atomic_set_release(&PACKET_CB(head_expected)->state, PACKET_STATE_CRYPTED);
-	skb = wg_packet_rx_dequeue_ready(peer, &peer->rx_shard0,
-					 &counter_valid);
-	if (skb != head_expected || !counter_valid)
+	batch_count = wg_packet_rx_dequeue_ready(
+		peer, &peer->rx_shard0, batch, counter_valid,
+		ARRAY_SIZE(batch));
+	if (batch_count != 2 || batch[0] != head_expected ||
+	    batch[1] != same_flow_expected || !counter_valid[0] ||
+	    !counter_valid[1])
 		goto out;
-	atomic_dec(&peer->rx_active);
-	dev_kfree_skb(skb);
-	skb = NULL;
-	skb = wg_packet_rx_dequeue_ready(peer, &peer->rx_shard0,
-					 &counter_valid);
-	if (skb != same_flow_expected || !counter_valid)
-		goto out;
-	atomic_dec(&peer->rx_active);
-	dev_kfree_skb(skb);
-	skb = NULL;
+	for (i = 0; i < batch_count; ++i) {
+		atomic_dec(&peer->rx_active);
+		dev_kfree_skb(batch[i]);
+	}
+	batch_count = 0;
 	success = true;
 	goto out;
 
@@ -711,8 +783,8 @@ err_distance:
 	pr_err("RX shard self-test counter-distance boundary: FAIL\n");
 	return false;
 out:
-	if (skb)
-		dev_kfree_skb(skb);
+	for (i = 0; i < batch_count; ++i)
+		dev_kfree_skb(batch[i]);
 	if (peer)
 		skb_queue_purge(&peer->rx_shard0.queue);
 	if (head)
@@ -737,49 +809,59 @@ int wg_packet_rx_poll(struct napi_struct *napi, int budget)
 	struct wg_peer *peer = shard->peer;
 	struct noise_keypair *keypair;
 	struct endpoint endpoint;
-	struct sk_buff *skb;
+	struct sk_buff *batch[WG_RX_REPLAY_BATCH_MAX];
+	unsigned int batch_count, i;
 	int work_done = 0;
-	bool counter_valid, free;
+	bool counter_valid[WG_RX_REPLAY_BATCH_MAX], free;
 
 	if (unlikely(budget <= 0))
 		return 0;
 
-	while ((skb = wg_packet_rx_dequeue_ready(peer, shard,
-						 &counter_valid)) != NULL) {
-		enum packet_state state =
-			atomic_read_acquire(&PACKET_CB(skb)->state);
+	while (work_done < budget) {
+		batch_count = wg_packet_rx_dequeue_ready(
+			peer, shard, batch, counter_valid,
+			min_t(unsigned int, ARRAY_SIZE(batch), budget - work_done));
+		if (!batch_count)
+			break;
 
-		keypair = PACKET_CB(skb)->keypair;
-		free = true;
+		for (i = 0; i < batch_count; ++i) {
+			struct sk_buff *skb = batch[i];
+			enum packet_state state =
+				atomic_read_acquire(&PACKET_CB(skb)->state);
 
-		if (unlikely(state != PACKET_STATE_CRYPTED || !counter_valid)) {
-			if (state == PACKET_STATE_CRYPTED && !counter_valid)
-				net_dbg_ratelimited("%s: Packet has invalid or too-distant nonce %llu (max %llu)\n",
-						    peer->device->dev->name,
-						    PACKET_CB(skb)->nonce,
-						    READ_ONCE(keypair->receiving_counter.counter));
-			goto next;
-		}
+			keypair = PACKET_CB(skb)->keypair;
+			free = true;
 
-		if (unlikely(wg_socket_endpoint_from_skb(&endpoint, skb))) {
-			DEV_STATS_INC(peer->device->dev, rx_dropped);
-			goto next;
-		}
+			if (unlikely(state != PACKET_STATE_CRYPTED ||
+				     !counter_valid[i])) {
+				if (state == PACKET_STATE_CRYPTED &&
+				    !counter_valid[i])
+					net_dbg_ratelimited("%s: Packet has invalid or too-distant nonce %llu (max %llu)\n",
+							    peer->device->dev->name,
+							    PACKET_CB(skb)->nonce,
+							    READ_ONCE(keypair->receiving_counter.counter));
+				goto next;
+			}
 
-		wg_reset_packet(skb, false);
-		wg_packet_consume_data_done(peer, shard, skb, &endpoint);
-		free = false;
+			if (unlikely(wg_socket_endpoint_from_skb(&endpoint, skb))) {
+				DEV_STATS_INC(peer->device->dev, rx_dropped);
+				goto next;
+			}
+
+			wg_reset_packet(skb, false);
+			wg_packet_consume_data_done(peer, shard, skb, &endpoint);
+			free = false;
 
 next:
-		atomic_dec(&peer->rx_active);
-		wg_peer_rx_shards_maybe_enable(peer);
-		wg_noise_keypair_put(keypair, false);
-		wg_peer_put(peer);
-		if (unlikely(free))
-			dev_kfree_skb(skb);
+			atomic_dec(&peer->rx_active);
+			wg_peer_rx_shards_maybe_enable(peer);
+			wg_noise_keypair_put(keypair, false);
+			wg_peer_put(peer);
+			if (unlikely(free))
+				dev_kfree_skb(skb);
 
-		if (++work_done >= budget)
-			break;
+			++work_done;
+		}
 	}
 
 	if (work_done < budget)
