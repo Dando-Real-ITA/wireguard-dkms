@@ -21,7 +21,14 @@ struct wg_device;
 struct wg_peer;
 
 enum {
-	WG_TX_MAX_SHARDS = 16
+	WG_TX_MAX_SHARDS = 16,
+	WG_RX_MAX_SHARDS = 16
+};
+
+struct wg_rx_shard {
+	struct wg_peer *peer;
+	struct sk_buff_head queue;
+	struct napi_struct napi;
 };
 
 struct wg_tx_shard {
@@ -59,7 +66,23 @@ struct wg_peer {
 	atomic_t tx_queue_count;
 	spinlock_t tx_seq_lock;
 	u64 tx_seq_next;
-	struct prev_queue rx_queue;
+	struct wg_rx_shard rx_shard0;
+	struct wg_rx_shard *rx_shards_extra;
+	unsigned int rx_shard_count;
+	unsigned int rx_shard_target_count;
+	atomic_t rx_queue_count;
+	spinlock_t rx_queue_lock;
+	struct work_struct rx_shard_work;
+	u32 rx_first_hash;
+	bool rx_first_hash_valid;
+	bool rx_second_hash_seen;
+	bool rx_shards_pending;
+	bool rx_shards_prepared;
+	bool rx_shards_failed;
+	atomic_t rx_active;
+	spinlock_t rx_endpoint_lock;
+	u64 rx_endpoint_keypair_id;
+	u64 rx_endpoint_counter;
 	struct sk_buff_head staged_packet_queue;
 	bool is_dead;
 	struct noise_keypairs keypairs;
@@ -88,7 +111,6 @@ struct wg_peer {
 	struct list_head peer_list;
 	struct list_head allowedips_list;
 	struct list_head allowedroutes_list;
-	struct napi_struct napi;
 	u64 internal_id;
 };
 
@@ -105,6 +127,7 @@ static inline struct wg_peer *wg_peer_get(struct wg_peer *peer)
 void wg_peer_put(struct wg_peer *peer);
 void wg_peer_remove(struct wg_peer *peer);
 void wg_peer_remove_all(struct wg_device *wg);
+void wg_peer_rx_shards_maybe_enable(struct wg_peer *peer);
 
 int wg_peer_init(void);
 void wg_peer_uninit(void);

@@ -102,6 +102,7 @@ static struct noise_keypair *keypair_create(struct wg_peer *peer)
 	if (unlikely(!keypair))
 		return NULL;
 	spin_lock_init(&keypair->receiving_counter.lock);
+	keypair->receiving_counter.pending_floor = U64_MAX;
 	keypair->internal_id = atomic64_inc_return(&keypair_counter);
 	keypair->entry.type = INDEX_HASHTABLE_KEYPAIR;
 	keypair->entry.peer = peer;

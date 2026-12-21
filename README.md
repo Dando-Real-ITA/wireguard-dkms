@@ -128,3 +128,18 @@ Authenticated handshakes update the peer endpoint port. Authenticated data can
 update a roaming peer's source IP, but does not change the endpoint port when
 the IP is unchanged. Therefore, a same-IP NAT port rebind is learned at the
 next handshake rather than from data packets.
+
+## Flow-sharded RX
+
+Each peer starts with one RX NAPI queue. When it sees a second distinct outer
+flow hash, the module prepares up to 16 RX shards (bounded by the online CPU
+count) in the background. Traffic stays on the original queue until it drains,
+so packets from a flow are not split during activation. Once active, the outer
+skb hash selects the shard; stock peers that send from one outer port continue
+to use one shard.
+
+Within a shard, a decrypted packet may pass an undecrypted packet from another
+flow, but not an earlier packet with the same outer flow hash. To protect
+WireGuard's replay window when shards progress at different rates, packets
+more than half a replay window ahead of the oldest queued packet for that
+keypair are dropped and counted in `rx_dropped`.

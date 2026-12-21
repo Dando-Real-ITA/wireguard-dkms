@@ -21,6 +21,57 @@
 static struct kmem_cache *peer_cache;
 static atomic64_t peer_counter = ATOMIC64_INIT(0);
 
+static void peer_rx_shard_worker(struct work_struct *work)
+{
+	struct wg_peer *peer = container_of(work, struct wg_peer, rx_shard_work);
+	struct wg_rx_shard *shards;
+	unsigned int i;
+
+	if (unlikely(READ_ONCE(peer->is_dead)))
+		return;
+
+	shards = kcalloc(peer->rx_shard_target_count - 1, sizeof(*shards),
+			 GFP_KERNEL);
+	if (unlikely(!shards)) {
+		spin_lock_bh(&peer->rx_queue_lock);
+		peer->rx_shards_pending = false;
+		peer->rx_shards_failed = true;
+		spin_unlock_bh(&peer->rx_queue_lock);
+		netdev_warn(peer->device->dev,
+			    "Unable to allocate RX shards for peer %llu\n",
+			    peer->internal_id);
+		return;
+	}
+
+	for (i = 1; i < peer->rx_shard_target_count; ++i) {
+		struct wg_rx_shard *shard = &shards[i - 1];
+
+		shard->peer = peer;
+		skb_queue_head_init(&shard->queue);
+		set_bit(NAPI_STATE_NO_BUSY_POLL, &shard->napi.state);
+		netif_napi_add(peer->device->dev, &shard->napi, wg_packet_rx_poll);
+		napi_enable(&shard->napi);
+	}
+
+	spin_lock_bh(&peer->rx_queue_lock);
+	peer->rx_shards_extra = shards;
+	peer->rx_shards_prepared = true;
+	peer->rx_shards_pending = false;
+	spin_unlock_bh(&peer->rx_queue_lock);
+	wg_peer_rx_shards_maybe_enable(peer);
+}
+
+void wg_peer_rx_shards_maybe_enable(struct wg_peer *peer)
+{
+	spin_lock_bh(&peer->rx_queue_lock);
+	if (peer->rx_shards_prepared && peer->rx_shard_count == 1 &&
+	    !atomic_read(&peer->rx_active) &&
+	    !atomic_read(&peer->rx_queue_count))
+		smp_store_release(&peer->rx_shard_count,
+				  peer->rx_shard_target_count);
+	spin_unlock_bh(&peer->rx_queue_lock);
+}
+
 struct wg_peer *wg_peer_create(struct wg_device *wg,
 			       const u8 public_key[NOISE_PUBLIC_KEY_LEN],
 			       const u8 preshared_key[NOISE_SYMMETRIC_KEY_LEN])
@@ -44,6 +95,9 @@ struct wg_peer *wg_peer_create(struct wg_device *wg,
 				  sizeof(*peer->tx_shards), GFP_KERNEL);
 	if (unlikely(!peer->tx_shards))
 		goto err;
+	peer->rx_shard_target_count =
+		rounddown_pow_of_two(min_t(unsigned int, WG_RX_MAX_SHARDS,
+					   num_online_cpus()));
 	peer->endpoint_cache_count = wg_socket_src_port_count();
 	peer->endpoint_caches = kcalloc(peer->endpoint_cache_count,
 					sizeof(*peer->endpoint_caches), GFP_KERNEL);
@@ -62,6 +116,13 @@ struct wg_peer *wg_peer_create(struct wg_device *wg,
 	}
 
 	peer->device = wg;
+	peer->rx_shard0.peer = peer;
+	peer->rx_shard_count = 1;
+	atomic_set(&peer->rx_queue_count, 0);
+	atomic_set(&peer->rx_active, 0);
+	spin_lock_init(&peer->rx_queue_lock);
+	spin_lock_init(&peer->rx_endpoint_lock);
+	INIT_WORK(&peer->rx_shard_work, peer_rx_shard_worker);
 	wg_noise_handshake_init(&peer->handshake, &wg->static_identity,
 				public_key, preshared_key, peer);
 	peer->internal_id = atomic64_inc_return(&peer_counter);
@@ -86,14 +147,14 @@ struct wg_peer *wg_peer_create(struct wg_device *wg,
 		shard->queue.shared_count = &peer->tx_queue_count;
 		INIT_WORK(&shard->work, wg_packet_tx_worker);
 	}
-	wg_prev_queue_init(&peer->rx_queue);
+	skb_queue_head_init(&peer->rx_shard0.queue);
 	rwlock_init(&peer->endpoint_lock);
 	kref_init(&peer->refcount);
 	skb_queue_head_init(&peer->staged_packet_queue);
 	wg_noise_reset_last_sent_handshake(&peer->last_sent_handshake);
-	set_bit(NAPI_STATE_NO_BUSY_POLL, &peer->napi.state);
-	netif_napi_add(wg->dev, &peer->napi, wg_packet_rx_poll);
-	napi_enable(&peer->napi);
+	set_bit(NAPI_STATE_NO_BUSY_POLL, &peer->rx_shard0.napi.state);
+	netif_napi_add(wg->dev, &peer->rx_shard0.napi, wg_packet_rx_poll);
+	napi_enable(&peer->rx_shard0.napi);
 	list_add_tail(&peer->peer_list, &wg->peer_list);
 	INIT_LIST_HEAD(&peer->allowedips_list);
 	INIT_LIST_HEAD(&peer->allowedroutes_list);
@@ -151,24 +212,39 @@ static void peer_remove_after_dead(struct wg_peer *peer)
 	 * this function.
 	 */
 	wg_timers_stop(peer);
+	cancel_work_sync(&peer->rx_shard_work);
 
 	/* The transition between packet encryption/decryption queues isn't
 	 * guarded by is_dead, but each reference's life is strictly bounded by
 	 * two generations: once for parallel crypto and once for serial
-	 * ingestion (now across the TX shards), so we can simply flush twice,
-	 * and be sure that we no longer have references inside these queues.
+	 * ingestion (across the TX workers or RX NAPIs), so flushing twice
+	 * drains references in those queues.
 	 */
 
 	/* a) For encrypt/decrypt. */
 	flush_workqueue(peer->device->packet_crypt_wq);
 	/* b.1) For all TX shard workers (but not receive, since that's NAPI). */
 	flush_workqueue(peer->device->packet_crypt_wq);
-	/* b.2.1) For receive (but not send, since that's wq). */
-	napi_disable(&peer->napi);
-	/* b.2.1) It's now safe to remove the napi struct, which must be done
+	/* b.2) For receive (but not send, since that's a workqueue). */
+	napi_disable(&peer->rx_shard0.napi);
+	if (peer->rx_shards_extra) {
+		unsigned int i;
+
+		for (i = 1; i < peer->rx_shard_target_count; ++i)
+			napi_disable(&peer->rx_shards_extra[i - 1].napi);
+	}
+	/* b.3) It's now safe to remove the NAPI structs, which must be done
 	 * here from process context.
 	 */
-	netif_napi_del(&peer->napi);
+	netif_napi_del(&peer->rx_shard0.napi);
+	if (peer->rx_shards_extra) {
+		unsigned int i;
+
+		for (i = 1; i < peer->rx_shard_target_count; ++i)
+			netif_napi_del(&peer->rx_shards_extra[i - 1].napi);
+		kfree(peer->rx_shards_extra);
+		peer->rx_shards_extra = NULL;
+	}
 
 	/* Ensure any workstructs we own (like transmit_handshake_work or
 	 * clear_peer_work) no longer are in use.
@@ -244,7 +320,13 @@ static void rcu_release(struct rcu_head *rcu)
 	kfree(peer->endpoint_caches);
 	for (i = 0; i < peer->tx_shard_count; ++i)
 		WARN_ON(wg_prev_queue_peek(&peer->tx_shards[i].queue));
-	WARN_ON(wg_prev_queue_peek(&peer->rx_queue));
+	WARN_ON(!skb_queue_empty(&peer->rx_shard0.queue));
+	if (peer->rx_shards_extra) {
+		for (i = 1; i < peer->rx_shard_target_count; ++i)
+			WARN_ON(!skb_queue_empty(
+				&peer->rx_shards_extra[i - 1].queue));
+		kfree(peer->rx_shards_extra);
+	}
 	kfree(peer->tx_shards);
 
 	/* The final zeroing takes care of clearing any remaining handshake key

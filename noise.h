@@ -17,6 +17,8 @@
 
 struct noise_replay_counter {
 	u64 counter;
+	u64 pending_floor;
+	u64 pending_generation;
 	spinlock_t lock;
 	unsigned long backtrack[COUNTER_BITS_TOTAL / BITS_PER_LONG];
 };

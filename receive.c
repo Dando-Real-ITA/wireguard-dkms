@@ -302,12 +302,11 @@ static bool decrypt_packet(struct sk_buff *skb, struct noise_keypair *keypair,
 }
 
 /* This is RFC6479, a replay detection bitmap algorithm that avoids bitshifts */
-static bool counter_validate(struct noise_replay_counter *counter, u64 their_counter)
+static bool __counter_validate(struct noise_replay_counter *counter,
+			       u64 their_counter)
 {
 	unsigned long index, index_current, top, i;
 	bool ret = false;
-
-	spin_lock_bh(&counter->lock);
 
 	if (unlikely(counter->counter >= REJECT_AFTER_MESSAGES + 1 ||
 		     their_counter >= REJECT_AFTER_MESSAGES))
@@ -336,20 +335,43 @@ static bool counter_validate(struct noise_replay_counter *counter, u64 their_cou
 				&counter->backtrack[index]);
 
 out:
+	return ret;
+}
+
+#ifdef DEBUG
+static bool counter_validate(struct noise_replay_counter *counter,
+			     u64 their_counter)
+{
+	bool ret;
+
+	spin_lock_bh(&counter->lock);
+	ret = __counter_validate(counter, their_counter);
 	spin_unlock_bh(&counter->lock);
 	return ret;
 }
+#endif
 
 #include "selftest/counter.c"
 
 static void wg_packet_consume_data_done(struct wg_peer *peer,
+					struct wg_rx_shard *shard,
 					struct sk_buff *skb,
 					struct endpoint *endpoint)
 {
 	struct net_device *dev = peer->device->dev;
+	struct noise_keypair *keypair = PACKET_CB(skb)->keypair;
+	u64 nonce = PACKET_CB(skb)->nonce;
 	unsigned int len, len_before_trim;
 
-	wg_socket_set_peer_endpoint_from_data(peer, endpoint);
+	spin_lock_bh(&peer->rx_endpoint_lock);
+	if (keypair->internal_id > peer->rx_endpoint_keypair_id ||
+	    (keypair->internal_id == peer->rx_endpoint_keypair_id &&
+	     nonce > peer->rx_endpoint_counter)) {
+		peer->rx_endpoint_keypair_id = keypair->internal_id;
+		peer->rx_endpoint_counter = nonce;
+		wg_socket_set_peer_endpoint_from_data(peer, endpoint);
+	}
+	spin_unlock_bh(&peer->rx_endpoint_lock);
 
 	if (unlikely(wg_noise_received_with_keypair(&peer->keypairs,
 						    PACKET_CB(skb)->keypair))) {
@@ -417,7 +439,7 @@ static void wg_packet_consume_data_done(struct wg_peer *peer,
 	if (unlikely(!wg_allowedroutes_check(peer, skb)))
 		goto dishonest_packet_peer;
 
-	napi_gro_receive(&peer->napi, skb);
+	napi_gro_receive(&shard->napi, skb);
 	update_rx_stats(peer, message_data_len(len_before_trim));
 	return;
 
@@ -444,36 +466,298 @@ packet_processed:
 	dev_kfree_skb(skb);
 }
 
+static u64 wg_packet_rx_pending_floor(struct wg_peer *peer,
+				      struct noise_keypair *keypair)
+{
+	u64 floor = U64_MAX;
+	unsigned int i;
+	unsigned int shard_count = smp_load_acquire(&peer->rx_shard_count);
+
+	for (i = 0; i < shard_count; ++i) {
+		struct wg_rx_shard *shard = i ?
+			&peer->rx_shards_extra[i - 1] : &peer->rx_shard0;
+		struct sk_buff *skb;
+
+		spin_lock(&shard->queue.lock);
+		skb_queue_walk(&shard->queue, skb) {
+			if (PACKET_CB(skb)->keypair == keypair &&
+			    atomic_read_acquire(&PACKET_CB(skb)->state) !=
+				    PACKET_STATE_DEAD)
+				floor = min(floor, PACKET_CB(skb)->nonce);
+		}
+		spin_unlock(&shard->queue.lock);
+	}
+	return floor;
+}
+
+static bool wg_packet_rx_counter_distance_safe(u64 floor, u64 nonce)
+{
+	return floor == U64_MAX || nonce <= floor ||
+	       nonce - floor <= COUNTER_WINDOW_SIZE / 2;
+}
+
+static bool wg_packet_rx_counter_validate(struct wg_peer *peer,
+					  struct sk_buff *skb)
+{
+	struct noise_keypair *keypair = PACKET_CB(skb)->keypair;
+	struct noise_replay_counter *counter = &keypair->receiving_counter;
+	u64 nonce = PACKET_CB(skb)->nonce;
+	unsigned int retry;
+
+	for (retry = 0; retry < 4; ++retry) {
+		u64 floor, generation;
+
+		spin_lock(&counter->lock);
+		floor = counter->pending_floor;
+		generation = counter->pending_generation;
+		if (wg_packet_rx_counter_distance_safe(floor, nonce)) {
+			bool valid = __counter_validate(counter, nonce);
+
+			spin_unlock(&counter->lock);
+			return valid;
+		}
+		spin_unlock(&counter->lock);
+
+		floor = wg_packet_rx_pending_floor(peer, keypair);
+		spin_lock(&counter->lock);
+		if (generation != counter->pending_generation) {
+			spin_unlock(&counter->lock);
+			continue;
+		}
+		counter->pending_floor = floor;
+		if (!wg_packet_rx_counter_distance_safe(floor, nonce)) {
+			spin_unlock(&counter->lock);
+			return false;
+		}
+		{
+			bool valid = __counter_validate(counter, nonce);
+
+			spin_unlock(&counter->lock);
+			return valid;
+		}
+	}
+	spin_lock(&counter->lock);
+	if (wg_packet_rx_counter_distance_safe(counter->pending_floor, nonce)) {
+		bool valid = __counter_validate(counter, nonce);
+
+		spin_unlock(&counter->lock);
+		return valid;
+	}
+	spin_unlock(&counter->lock);
+	return false;
+}
+
+static struct sk_buff *wg_packet_rx_dequeue_ready(struct wg_peer *peer,
+						   struct wg_rx_shard *shard,
+						   bool *counter_valid)
+{
+	u32 blocked_hashes[WG_MAX_SRC_PORTS];
+	unsigned int blocked_count = 0;
+	bool blocked_overflow = false;
+	struct sk_buff *skb, *selected = NULL;
+	enum packet_state state = PACKET_STATE_DEAD;
+	bool single_shard;
+
+	*counter_valid = false;
+retry:
+	single_shard = smp_load_acquire(&peer->rx_shard_count) == 1;
+	if (single_shard) {
+		spin_lock_bh(&peer->rx_queue_lock);
+		if (peer->rx_shard_count != 1) {
+			spin_unlock_bh(&peer->rx_queue_lock);
+			goto retry;
+		}
+	}
+
+	spin_lock(&shard->queue.lock);
+	skb_queue_walk(&shard->queue, skb) {
+		unsigned int i;
+
+		state = atomic_read_acquire(&PACKET_CB(skb)->state);
+		if (state == PACKET_STATE_DEAD) {
+			selected = skb;
+			break;
+		}
+		if (state == PACKET_STATE_UNCRYPTED) {
+			for (i = 0; i < blocked_count; ++i) {
+				if (blocked_hashes[i] == PACKET_CB(skb)->rx_flow_hash)
+					break;
+			}
+			if (i == blocked_count) {
+				if (blocked_count < ARRAY_SIZE(blocked_hashes))
+					blocked_hashes[blocked_count++] =
+						PACKET_CB(skb)->rx_flow_hash;
+				else
+					blocked_overflow = true;
+			}
+			continue;
+		}
+		if (blocked_overflow)
+			continue;
+		for (i = 0; i < blocked_count; ++i) {
+			if (blocked_hashes[i] == PACKET_CB(skb)->rx_flow_hash)
+				break;
+		}
+		if (i == blocked_count) {
+			selected = skb;
+			break;
+		}
+	}
+	spin_unlock(&shard->queue.lock);
+
+	if (!selected) {
+		if (single_shard)
+			spin_unlock_bh(&peer->rx_queue_lock);
+		return NULL;
+	}
+
+	if (selected && state == PACKET_STATE_CRYPTED) {
+		if (wg_packet_rx_counter_validate(peer, selected)) {
+			*counter_valid = true;
+		} else {
+			DEV_STATS_INC(peer->device->dev, rx_dropped);
+		}
+	}
+	spin_lock(&shard->queue.lock);
+	__skb_unlink(selected, &shard->queue);
+	spin_unlock(&shard->queue.lock);
+	atomic_dec(&peer->rx_queue_count);
+	atomic_inc(&peer->rx_active);
+	if (single_shard)
+		spin_unlock_bh(&peer->rx_queue_lock);
+	return selected;
+}
+
+#ifdef DEBUG
+bool __init wg_packet_rx_selftest(void)
+{
+	struct wg_peer *peer;
+	struct noise_keypair *keypair;
+	struct sk_buff *head, *same_flow, *other_flow, *skb = NULL;
+	struct sk_buff *head_expected, *same_flow_expected, *other_flow_expected;
+	bool counter_valid, success = false;
+
+	if (wg_packet_rx_counter_distance_safe(0, COUNTER_WINDOW_SIZE / 2 + 1) ||
+	    !wg_packet_rx_counter_distance_safe(0, COUNTER_WINDOW_SIZE / 2) ||
+	    !wg_packet_rx_counter_distance_safe(2, 1) ||
+	    !wg_packet_rx_counter_distance_safe(U64_MAX, U64_MAX - 1))
+		goto err_distance;
+
+	peer = kzalloc(sizeof(*peer), GFP_KERNEL);
+	if (peer) {
+		spin_lock_init(&peer->rx_queue_lock);
+		skb_queue_head_init(&peer->rx_shard0.queue);
+	}
+	keypair = kvzalloc(sizeof(*keypair), GFP_KERNEL);
+	head = alloc_skb(0, GFP_KERNEL);
+	same_flow = alloc_skb(0, GFP_KERNEL);
+	other_flow = alloc_skb(0, GFP_KERNEL);
+	if (!peer || !keypair || !head || !same_flow || !other_flow)
+		goto out;
+
+	peer->rx_shard_count = 1;
+	peer->rx_shard0.peer = peer;
+	atomic_set(&peer->rx_queue_count, 3);
+	atomic_set(&peer->rx_active, 0);
+	spin_lock_init(&keypair->receiving_counter.lock);
+	keypair->receiving_counter.pending_floor = 0;
+
+#define RX_TEST_PACKET(_skb, _nonce, _hash, _state) do { \
+	PACKET_CB(_skb)->keypair = keypair; \
+	PACKET_CB(_skb)->nonce = (_nonce); \
+	PACKET_CB(_skb)->rx_flow_hash = (_hash); \
+	atomic_set(&PACKET_CB(_skb)->state, (_state)); \
+	skb_queue_tail(&peer->rx_shard0.queue, (_skb)); \
+} while (0)
+	RX_TEST_PACKET(head, 0, 0x11, PACKET_STATE_UNCRYPTED);
+	RX_TEST_PACKET(same_flow, 1, 0x11, PACKET_STATE_CRYPTED);
+	RX_TEST_PACKET(other_flow, 2, 0x22, PACKET_STATE_CRYPTED);
+#undef RX_TEST_PACKET
+	head_expected = head;
+	same_flow_expected = same_flow;
+	other_flow_expected = other_flow;
+	head = same_flow = other_flow = NULL;
+
+	skb = wg_packet_rx_dequeue_ready(peer, &peer->rx_shard0,
+					 &counter_valid);
+	if (skb != other_flow_expected || !counter_valid)
+		goto out;
+	atomic_dec(&peer->rx_active);
+	dev_kfree_skb(skb);
+	skb = NULL;
+	if (wg_packet_rx_dequeue_ready(peer, &peer->rx_shard0,
+				       &counter_valid))
+		goto out;
+
+	atomic_set_release(&PACKET_CB(head_expected)->state, PACKET_STATE_CRYPTED);
+	skb = wg_packet_rx_dequeue_ready(peer, &peer->rx_shard0,
+					 &counter_valid);
+	if (skb != head_expected || !counter_valid)
+		goto out;
+	atomic_dec(&peer->rx_active);
+	dev_kfree_skb(skb);
+	skb = NULL;
+	skb = wg_packet_rx_dequeue_ready(peer, &peer->rx_shard0,
+					 &counter_valid);
+	if (skb != same_flow_expected || !counter_valid)
+		goto out;
+	atomic_dec(&peer->rx_active);
+	dev_kfree_skb(skb);
+	skb = NULL;
+	success = true;
+	goto out;
+
+err_distance:
+	pr_err("RX shard self-test counter-distance boundary: FAIL\n");
+	return false;
+out:
+	if (skb)
+		dev_kfree_skb(skb);
+	if (peer)
+		skb_queue_purge(&peer->rx_shard0.queue);
+	if (head)
+		dev_kfree_skb(head);
+	if (same_flow)
+		dev_kfree_skb(same_flow);
+	if (other_flow)
+		dev_kfree_skb(other_flow);
+	kfree(peer);
+	kvfree(keypair);
+	if (!success)
+		pr_err("RX shard self-test ordering: FAIL\n");
+	else
+		pr_info("RX shard self-tests: pass\n");
+	return success;
+}
+#endif
+
 int wg_packet_rx_poll(struct napi_struct *napi, int budget)
 {
-	struct wg_peer *peer = container_of(napi, struct wg_peer, napi);
+	struct wg_rx_shard *shard = container_of(napi, struct wg_rx_shard, napi);
+	struct wg_peer *peer = shard->peer;
 	struct noise_keypair *keypair;
 	struct endpoint endpoint;
-	enum packet_state state;
 	struct sk_buff *skb;
 	int work_done = 0;
-	bool free;
+	bool counter_valid, free;
 
 	if (unlikely(budget <= 0))
 		return 0;
 
-	while ((skb = wg_prev_queue_peek(&peer->rx_queue)) != NULL &&
-	       (state = atomic_read_acquire(&PACKET_CB(skb)->state)) !=
-		       PACKET_STATE_UNCRYPTED) {
-		wg_prev_queue_drop_peeked(&peer->rx_queue);
+	while ((skb = wg_packet_rx_dequeue_ready(peer, shard,
+						 &counter_valid)) != NULL) {
+		enum packet_state state =
+			atomic_read_acquire(&PACKET_CB(skb)->state);
+
 		keypair = PACKET_CB(skb)->keypair;
 		free = true;
 
-		if (unlikely(state != PACKET_STATE_CRYPTED))
-			goto next;
-
-		if (unlikely(!counter_validate(&keypair->receiving_counter,
-					       PACKET_CB(skb)->nonce))) {
-			net_dbg_ratelimited("%s: Packet has invalid nonce %llu (max %llu)\n",
-					    peer->device->dev->name,
-					    PACKET_CB(skb)->nonce,
-					    READ_ONCE(keypair->receiving_counter.counter));
-			DEV_STATS_INC(peer->device->dev, rx_dropped);
+		if (unlikely(state != PACKET_STATE_CRYPTED || !counter_valid)) {
+			if (state == PACKET_STATE_CRYPTED && !counter_valid)
+				net_dbg_ratelimited("%s: Packet has invalid or too-distant nonce %llu (max %llu)\n",
+						    peer->device->dev->name,
+						    PACKET_CB(skb)->nonce,
+						    READ_ONCE(keypair->receiving_counter.counter));
 			goto next;
 		}
 
@@ -483,10 +767,12 @@ int wg_packet_rx_poll(struct napi_struct *napi, int budget)
 		}
 
 		wg_reset_packet(skb, false);
-		wg_packet_consume_data_done(peer, skb, &endpoint);
+		wg_packet_consume_data_done(peer, shard, skb, &endpoint);
 		free = false;
 
 next:
+		atomic_dec(&peer->rx_active);
+		wg_peer_rx_shards_maybe_enable(peer);
 		wg_noise_keypair_put(keypair, false);
 		wg_peer_put(peer);
 		if (unlikely(free))
@@ -551,8 +837,10 @@ static void wg_packet_consume_data(struct wg_device *wg, struct sk_buff *skb)
 	if (unlikely(READ_ONCE(peer->is_dead)))
 		goto err;
 
-	ret = wg_queue_enqueue_per_device_and_peer(&wg->decrypt_queue, &peer->rx_queue, skb, 1,
-						   wg->packet_crypt_wq, true);
+	PACKET_CB(skb)->nonce =
+		le64_to_cpu(((struct message_data *)skb->data)->counter);
+	ret = wg_queue_enqueue_per_device_and_rx_peer(&wg->decrypt_queue, peer, skb,
+						      wg->packet_crypt_wq);
 	if (unlikely(ret == -EPIPE)) {
 		DEV_STATS_INC(wg->dev, rx_dropped);
 		wg_queue_enqueue_per_peer_rx(skb, PACKET_STATE_DEAD);

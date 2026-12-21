@@ -66,8 +66,10 @@ struct packet_cb {
 	atomic_t state;
 	u32 mtu;
 	u32 queued; /* packets accounted in the prev_queue for this entry */
+	u32 rx_flow_hash;
 	u8 ds;
 	u8 tx_shard;
+	u8 rx_shard;
 };
 
 #define PACKET_CB(skb) ((struct packet_cb *)((skb)->cb))
@@ -272,6 +274,96 @@ static inline int wg_queue_enqueue_per_device_and_peer(
 	return 0;
 }
 
+static inline int wg_queue_enqueue_per_device_and_rx_peer(
+	struct crypt_queue *device_queue, struct wg_peer *peer,
+	struct sk_buff *skb, struct workqueue_struct *wq)
+{
+	unsigned int shard_index;
+	struct wg_rx_shard *shard;
+	struct noise_replay_counter *counter =
+		&PACKET_CB(skb)->keypair->receiving_counter;
+	unsigned int shard_count;
+	int queue_count;
+	u32 hash;
+	int target, cpu;
+
+	atomic_set_release(&PACKET_CB(skb)->state, PACKET_STATE_UNCRYPTED);
+	hash = skb_get_hash(skb);
+	PACKET_CB(skb)->rx_flow_hash = hash;
+
+	for (;;) {
+		shard_count = smp_load_acquire(&peer->rx_shard_count);
+		if (shard_count > 1) {
+			queue_count = atomic_read(&peer->rx_queue_count);
+			do {
+				if (unlikely(queue_count >= MAX_QUEUED_PACKETS))
+					return -ENOSPC;
+			} while (!atomic_try_cmpxchg(&peer->rx_queue_count,
+						     &queue_count,
+						     queue_count + 1));
+			shard_index = hash & (shard_count - 1);
+			shard = shard_index ?
+				&peer->rx_shards_extra[shard_index - 1] :
+				&peer->rx_shard0;
+			spin_lock_bh(&counter->lock);
+			if (PACKET_CB(skb)->nonce < counter->pending_floor)
+				counter->pending_floor = PACKET_CB(skb)->nonce;
+			++counter->pending_generation;
+			skb_queue_tail(&shard->queue, skb);
+			spin_unlock_bh(&counter->lock);
+			break;
+		}
+
+		spin_lock_bh(&peer->rx_queue_lock);
+		if (peer->rx_shard_count > 1) {
+			spin_unlock_bh(&peer->rx_queue_lock);
+			continue;
+		}
+		if (unlikely(atomic_read(&peer->rx_queue_count) >=
+			     MAX_QUEUED_PACKETS)) {
+			spin_unlock_bh(&peer->rx_queue_lock);
+			return -ENOSPC;
+		}
+		atomic_inc(&peer->rx_queue_count);
+		shard_index = 0;
+		shard = &peer->rx_shard0;
+		spin_lock(&counter->lock);
+		if (PACKET_CB(skb)->nonce < counter->pending_floor)
+			counter->pending_floor = PACKET_CB(skb)->nonce;
+		++counter->pending_generation;
+		skb_queue_tail(&shard->queue, skb);
+		spin_unlock(&counter->lock);
+
+		if (peer->rx_shard_target_count > 1 &&
+		    !peer->rx_shards_prepared && !peer->rx_shards_failed) {
+			if (!peer->rx_first_hash_valid) {
+				peer->rx_first_hash = hash;
+				peer->rx_first_hash_valid = true;
+			} else if (hash != peer->rx_first_hash) {
+				peer->rx_second_hash_seen = true;
+			}
+			if (peer->rx_second_hash_seen && !peer->rx_shards_pending) {
+				peer->rx_shards_pending = true;
+				schedule_work(&peer->rx_shard_work);
+			}
+		}
+		spin_unlock_bh(&peer->rx_queue_lock);
+		break;
+	}
+	PACKET_CB(skb)->rx_shard = shard_index;
+
+	target = wg_crypt_queue_next_cpu(device_queue, WG_RX_CRYPT_BATCH, true);
+	cpu = wg_crypt_queue_produce_bh(device_queue, skb, target);
+	if (unlikely(cpu < 0))
+		return -EPIPE;
+	if (unlikely(cpu != target)) {
+		WRITE_ONCE(device_queue->last_cpu, cpu);
+		WRITE_ONCE(device_queue->batch, 0);
+	}
+	queue_work_on(cpu, wq, &per_cpu_ptr(device_queue->worker, cpu)->work);
+	return 0;
+}
+
 static inline void wg_queue_enqueue_per_peer_tx(struct sk_buff *skb, enum packet_state state)
 {
 	/* We take a reference, because as soon as we call atomic_set, the
@@ -291,14 +383,19 @@ static inline void wg_queue_enqueue_per_peer_rx(struct sk_buff *skb, enum packet
 	 * peer can be freed from below us.
 	 */
 	struct wg_peer *peer = wg_peer_get(PACKET_PEER(skb));
+	struct wg_rx_shard *shard =
+		PACKET_CB(skb)->rx_shard ?
+		&peer->rx_shards_extra[PACKET_CB(skb)->rx_shard - 1] :
+		&peer->rx_shard0;
 
 	atomic_set_release(&PACKET_CB(skb)->state, state);
-	napi_schedule(&peer->napi);
+	napi_schedule(&shard->napi);
 	wg_peer_put(peer);
 }
 
 #ifdef DEBUG
 bool wg_packet_counter_selftest(void);
+bool wg_packet_rx_selftest(void);
 bool wg_packet_queue_batch_selftest(void);
 bool wg_packet_tx_sequence_selftest(void);
 #endif
