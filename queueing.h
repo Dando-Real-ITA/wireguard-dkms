@@ -308,7 +308,9 @@ static inline int wg_queue_enqueue_per_device_and_rx_peer(
 			spin_lock_bh(&counter->lock);
 			if (PACKET_CB(skb)->nonce < counter->pending_floor)
 				counter->pending_floor = PACKET_CB(skb)->nonce;
-			++counter->pending_generation;
+			if (counter->scanners &&
+			    PACKET_CB(skb)->nonce < counter->scan_floor)
+				counter->scan_floor = PACKET_CB(skb)->nonce;
 			skb_queue_tail(&shard->queue, skb);
 			spin_unlock_bh(&counter->lock);
 			break;
@@ -330,7 +332,9 @@ static inline int wg_queue_enqueue_per_device_and_rx_peer(
 		spin_lock(&counter->lock);
 		if (PACKET_CB(skb)->nonce < counter->pending_floor)
 			counter->pending_floor = PACKET_CB(skb)->nonce;
-		++counter->pending_generation;
+		if (counter->scanners &&
+		    PACKET_CB(skb)->nonce < counter->scan_floor)
+			counter->scan_floor = PACKET_CB(skb)->nonce;
 		skb_queue_tail(&shard->queue, skb);
 		spin_unlock(&counter->lock);
 

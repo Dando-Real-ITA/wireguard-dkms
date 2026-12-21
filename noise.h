@@ -18,7 +18,9 @@
 struct noise_replay_counter {
 	u64 counter;
 	u64 pending_floor;
-	u64 pending_generation;
+	/* Minimum nonce enqueued while any floor rescan is in progress. */
+	u64 scan_floor;
+	unsigned int scanners;
 	spinlock_t lock;
 	unsigned long backtrack[COUNTER_BITS_TOTAL / BITS_PER_LONG];
 };

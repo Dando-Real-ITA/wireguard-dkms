@@ -497,6 +497,10 @@ static bool wg_packet_rx_counter_distance_safe(u64 floor, u64 nonce)
 }
 
 #define WG_RX_REPLAY_BATCH_MAX 64
+/* How many packets past the batch limit dequeue may look at, to bypass flows
+ * blocked by an undecrypted head; bounds the walk so it stays O(1) per call.
+ */
+#define WG_RX_SCAN_LOOKAHEAD 64
 
 static u64 wg_packet_rx_counter_batch_floor(struct sk_buff **batch,
 					    unsigned int count)
@@ -515,53 +519,40 @@ static unsigned int wg_packet_rx_counter_validate_batch(
 {
 	struct noise_keypair *keypair = PACKET_CB(batch[0])->keypair;
 	struct noise_replay_counter *counter = &keypair->receiving_counter;
-	unsigned int i = 0, retry = 0;
+	unsigned int i = 0;
 
 	while (i < count) {
-		u64 floor, generation;
+		u64 floor;
 
 		spin_lock(&counter->lock);
-		floor = counter->pending_floor;
 		if (!wg_packet_rx_counter_distance_safe(
-			    floor, PACKET_CB(batch[i])->nonce)) {
-			generation = counter->pending_generation;
+			    counter->pending_floor, PACKET_CB(batch[i])->nonce)) {
+			/* The cached floor only ever decreases on enqueue, so
+			 * rescan the queues. Enqueues racing with the walk are
+			 * folded in through scan_floor.
+			 */
+			if (!counter->scanners++)
+				counter->scan_floor = U64_MAX;
 			spin_unlock(&counter->lock);
 
 			floor = wg_packet_rx_pending_floor(peer, keypair);
-			spin_lock(&counter->lock);
-			if (generation != counter->pending_generation) {
-				spin_unlock(&counter->lock);
-				if (++retry < 4)
-					continue;
 
-				spin_lock(&counter->lock);
-				floor = counter->pending_floor;
-				if (!wg_packet_rx_counter_distance_safe(
-					    floor, PACKET_CB(batch[i])->nonce)) {
-					if (floor == wg_packet_rx_counter_batch_floor(
-							     batch, i)) {
-						spin_unlock(&counter->lock);
-						return i;
-					}
-					valid[i++] = false;
-					spin_unlock(&counter->lock);
-					retry = 0;
-					continue;
-				}
-			} else {
+			spin_lock(&counter->lock);
+			floor = min(floor, counter->scan_floor);
+			--counter->scanners;
+			if (floor > counter->pending_floor)
 				counter->pending_floor = floor;
-				if (!wg_packet_rx_counter_distance_safe(
-					    floor, PACKET_CB(batch[i])->nonce)) {
-					if (floor == wg_packet_rx_counter_batch_floor(
-							     batch, i)) {
-						spin_unlock(&counter->lock);
-						return i;
-					}
-					valid[i++] = false;
+			if (!wg_packet_rx_counter_distance_safe(
+				    counter->pending_floor,
+				    PACKET_CB(batch[i])->nonce)) {
+				if (counter->pending_floor ==
+				    wg_packet_rx_counter_batch_floor(batch, i)) {
 					spin_unlock(&counter->lock);
-					retry = 0;
-					continue;
+					return i;
 				}
+				valid[i++] = false;
+				spin_unlock(&counter->lock);
+				continue;
 			}
 		}
 
@@ -574,7 +565,6 @@ static unsigned int wg_packet_rx_counter_validate_batch(
 				 counter->pending_floor,
 				 PACKET_CB(batch[i])->nonce));
 		spin_unlock(&counter->lock);
-		retry = 0;
 	}
 	return count;
 }
@@ -586,7 +576,7 @@ static unsigned int wg_packet_rx_dequeue_ready(struct wg_peer *peer,
 					       unsigned int limit)
 {
 	u32 blocked_hashes[WG_MAX_SRC_PORTS];
-	unsigned int blocked_count = 0, batch_count = 0, i;
+	unsigned int blocked_count = 0, batch_count = 0, scanned = 0, i;
 	bool blocked_overflow = false;
 	struct sk_buff *skb;
 	struct noise_keypair *keypair = NULL;
@@ -608,6 +598,8 @@ retry:
 
 	spin_lock(&shard->queue.lock);
 	skb_queue_walk(&shard->queue, skb) {
+		if (++scanned > limit + WG_RX_SCAN_LOOKAHEAD)
+			break;
 		state = atomic_read_acquire(&PACKET_CB(skb)->state);
 		if (state == PACKET_STATE_DEAD) {
 			if (!batch_count)
