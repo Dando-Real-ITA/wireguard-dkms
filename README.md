@@ -146,3 +146,16 @@ keypair are dropped and counted in `rx_dropped`.
 Ready packets using the same keypair are replay-checked in bounded groups, so
 normal batches amortize replay-counter lock acquisition across packets while
 retaining individual accept/reject decisions.
+
+## Timer Coalescing
+
+Stock WireGuard calls `mod_timer()`/`timer_delete()` on several peer timers for every packet sent or received. This module instead records the packet time and an
+event bit without locking, and applies all pending timer updates for a peer in one batch, at most once every 250 ms (`TIMER_COALESCE_MS`).
+
+- Deadlines are computed from the recorded packet time, not from when the batch runs, so timers fire at the same moments as in stock WireGuard.
+- A pending keepalive or new-handshake timer is never pushed back, as in stock. Under one-way traffic the sender still starts a recovery handshake after 15 s
+  without a reply, and the receiver still sends a keepalive 10 s after the first unanswered data packet.
+- Cancellations can be applied up to 250 ms late, so every expiry callback rechecks the recorded timestamps before sending and skips keepalives or handshakes that
+  newer traffic has made unnecessary.
+- Persistent keepalive is measured from the last authenticated packet sent or received. If it expires before a pending batch is applied, the callback re-arms
+  it to the correct deadline instead of sending.

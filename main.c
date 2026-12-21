@@ -9,6 +9,7 @@
 #include "queueing.h"
 #include "ratelimiter.h"
 #include "netlink.h"
+#include "timers.h"
 
 #include "uapi/linux/wireguard.h"
 
@@ -35,6 +36,7 @@ static int __init wg_mod_init(void)
 	    !wg_packet_rx_selftest() ||
 	    !wg_packet_queue_batch_selftest() ||
 	    !wg_packet_tx_sequence_selftest() ||
+	    !wg_timers_selftest() ||
 	    !wg_ratelimiter_selftest())
 		goto err_peer;
 #endif

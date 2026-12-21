@@ -59,6 +59,11 @@ struct endpoint {
 	};
 };
 
+/* Jiffies of the latest authenticated packet events, for timer coalescing. */
+struct wg_timer_stamps {
+	unsigned long tx, rx, data_tx, data_rx, traversal;
+};
+
 struct wg_peer {
 	struct wg_device *device;
 	struct wg_tx_shard *tx_shards;
@@ -101,6 +106,11 @@ struct wg_peer {
 	struct timer_list timer_retransmit_handshake, timer_send_keepalive;
 	struct timer_list timer_new_handshake, timer_zero_key_material;
 	struct timer_list timer_persistent_keepalive;
+	struct timer_list timer_coalesce;
+	spinlock_t timer_lock;
+	unsigned long timer_events, timer_flags, timer_next_update;
+	struct wg_timer_stamps timer_stamps;
+	unsigned long timer_new_handshake_anchor;
 	unsigned int timer_handshake_attempts;
 	u16 persistent_keepalive_interval;
 	bool timer_need_another_keepalive;
