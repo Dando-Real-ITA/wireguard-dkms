@@ -95,15 +95,17 @@ fail:
 static void wg_packet_send_handshake_initiation(struct wg_peer *peer)
 {
 	struct message_handshake_initiation packet;
+	struct endpoint endpoint;
 
 	if (!wg_birthdate_has_expired(atomic64_read(&peer->last_sent_handshake),
 				      REKEY_TIMEOUT))
 		return; /* This function is rate limited. */
 
 	atomic64_set(&peer->last_sent_handshake, ktime_get_coarse_boottime_ns());
+	wg_socket_get_peer_endpoint(peer, &endpoint);
 	net_dbg_ratelimited("%s: Sending handshake initiation to peer %llu (%pISpfsc)\n",
 			    peer->device->dev->name, peer->internal_id,
-			    &peer->endpoint.addr);
+			    &endpoint.addr);
 
 	if (wg_noise_handshake_create_initiation(&packet, &peer->handshake)) {
 		wg_cookie_add_mac_to_packet(&packet, sizeof(packet), peer);
@@ -159,11 +161,13 @@ out:
 void wg_packet_send_handshake_response(struct wg_peer *peer)
 {
 	struct message_handshake_response packet;
+	struct endpoint endpoint;
 
 	atomic64_set(&peer->last_sent_handshake, ktime_get_coarse_boottime_ns());
+	wg_socket_get_peer_endpoint(peer, &endpoint);
 	net_dbg_ratelimited("%s: Sending handshake response to peer %llu (%pISpfsc)\n",
 			    peer->device->dev->name, peer->internal_id,
-			    &peer->endpoint.addr);
+			    &endpoint.addr);
 
 	if (wg_noise_handshake_create_response(&packet, &peer->handshake)) {
 		wg_cookie_add_mac_to_packet(&packet, sizeof(packet), peer);
@@ -290,6 +294,7 @@ static bool encrypt_packet(struct sk_buff *skb, struct noise_keypair *keypair)
 void wg_packet_send_keepalive(struct wg_peer *peer)
 {
 	struct sk_buff *skb;
+	struct endpoint endpoint;
 
 	if (skb_queue_empty_lockless(&peer->staged_packet_queue)) {
 		skb = alloc_skb(DATA_PACKET_HEAD_ROOM + MESSAGE_MINIMUM_LENGTH,
@@ -300,9 +305,10 @@ void wg_packet_send_keepalive(struct wg_peer *peer)
 		skb->dev = peer->device->dev;
 		PACKET_CB(skb)->mtu = skb->dev->mtu;
 		skb_queue_tail(&peer->staged_packet_queue, skb);
+		wg_socket_get_peer_endpoint(peer, &endpoint);
 		net_dbg_ratelimited("%s: Sending keepalive packet to peer %llu (%pISpfsc)\n",
 				    peer->device->dev->name, peer->internal_id,
-				    &peer->endpoint.addr);
+				    &endpoint.addr);
 	}
 
 	wg_packet_send_staged_packets(peer);

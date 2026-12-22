@@ -141,6 +141,7 @@ static netdev_tx_t wg_xmit(struct sk_buff *skb, struct net_device *dev)
 	struct wg_peer *peer;
 	struct sk_buff *next;
 	sa_family_t family;
+	struct endpoint endpoint;
 	u32 mtu;
 	int ret;
 
@@ -162,7 +163,8 @@ static netdev_tx_t wg_xmit(struct sk_buff *skb, struct net_device *dev)
 		goto err_icmp;
 	}
 
-	family = READ_ONCE(peer->endpoint.addr.sa_family);
+	wg_socket_get_peer_endpoint(peer, &endpoint);
+	family = endpoint.addr.sa_family;
 	if (unlikely(family != AF_INET && family != AF_INET6)) {
 		ret = -EDESTADDRREQ;
 		net_dbg_ratelimited("%s: No valid endpoint has been configured or discovered for peer %llu\n",

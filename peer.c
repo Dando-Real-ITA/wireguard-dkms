@@ -101,21 +101,6 @@ struct wg_peer *wg_peer_create(struct wg_device *wg,
 		rounddown_pow_of_two(min_t(unsigned int, WG_RX_MAX_SHARDS,
 					   num_online_cpus()));
 	peer->endpoint_cache_count = wg_socket_src_port_count();
-	peer->endpoint_caches = kcalloc(peer->endpoint_cache_count,
-					sizeof(*peer->endpoint_caches), GFP_KERNEL);
-	if (unlikely(!peer->endpoint_caches))
-		goto err_shards;
-	spin_lock_init(&peer->endpoint_cache_lock);
-	peer->endpoint_caches[0] = kzalloc(sizeof(**peer->endpoint_caches),
-					   GFP_KERNEL);
-	if (unlikely(!peer->endpoint_caches[0]))
-		goto err_endpoint_caches;
-	ret = dst_cache_init(peer->endpoint_caches[0], GFP_KERNEL);
-	if (unlikely(ret)) {
-		kfree(peer->endpoint_caches[0]);
-		peer->endpoint_caches[0] = NULL;
-		goto err_endpoint_caches;
-	}
 
 	peer->device = wg;
 	peer->rx_shard0.peer = peer;
@@ -140,6 +125,7 @@ struct wg_peer *wg_peer_create(struct wg_device *wg,
 	peer->tx_seq_next = 0;
 	atomic64_set(&peer->control_tx_bytes, 0);
 	atomic64_set(&peer->control_rx_bytes, 0);
+	spin_lock_init(&peer->endpoint_lock);
 	for (i = 0; i < peer->tx_shard_count; ++i) {
 		struct wg_tx_shard *shard = &peer->tx_shards[i];
 		unsigned int cpu_index = (peer->internal_id + i) % num_online_cpus();
@@ -153,7 +139,6 @@ struct wg_peer *wg_peer_create(struct wg_device *wg,
 		INIT_WORK(&shard->work, wg_packet_tx_worker);
 	}
 	skb_queue_head_init(&peer->rx_shard0.queue);
-	rwlock_init(&peer->endpoint_lock);
 	kref_init(&peer->refcount);
 	skb_queue_head_init(&peer->staged_packet_queue);
 	wg_noise_reset_last_sent_handshake(&peer->last_sent_handshake);
@@ -168,15 +153,9 @@ struct wg_peer *wg_peer_create(struct wg_device *wg,
 	pr_debug("%s: Peer %llu created\n", wg->dev->name, peer->internal_id);
 	return peer;
 
-err_shards:
-	kfree(peer->tx_shards);
 err:
 	kmem_cache_free(peer_cache, peer);
 	return ERR_PTR(ret);
-
-err_endpoint_caches:
-	kfree(peer->endpoint_caches);
-	goto err_shards;
 }
 
 struct wg_peer *wg_peer_get_maybe_zero(struct wg_peer *peer)
@@ -314,15 +293,11 @@ void wg_peer_remove_all(struct wg_device *wg)
 static void rcu_release(struct rcu_head *rcu)
 {
 	struct wg_peer *peer = container_of(rcu, struct wg_peer, rcu);
+	struct wg_endpoint_state *endpoint_state;
 	unsigned int i;
 
-	for (i = 0; i < peer->endpoint_cache_count; ++i) {
-		if (!peer->endpoint_caches[i])
-			continue;
-		dst_cache_destroy(peer->endpoint_caches[i]);
-		kfree(peer->endpoint_caches[i]);
-	}
-	kfree(peer->endpoint_caches);
+	endpoint_state = rcu_dereference_protected(peer->endpoint_state, 1);
+	wg_socket_endpoint_state_free(endpoint_state);
 	for (i = 0; i < peer->tx_shard_count; ++i)
 		WARN_ON(wg_prev_queue_peek(&peer->tx_shards[i].queue));
 	WARN_ON(!skb_queue_empty(&peer->rx_shard0.queue));
@@ -344,10 +319,12 @@ static void rcu_release(struct rcu_head *rcu)
 static void kref_release(struct kref *refcount)
 {
 	struct wg_peer *peer = container_of(refcount, struct wg_peer, refcount);
+	struct endpoint endpoint;
 
+	wg_socket_get_peer_endpoint(peer, &endpoint);
 	pr_debug("%s: Peer %llu (%pISpfsc) destroyed\n",
 		 peer->device->dev->name, peer->internal_id,
-		 &peer->endpoint.addr);
+		 &endpoint.addr);
 
 	/* Remove ourself from dynamic runtime lookup structures, now that the
 	 * last reference is gone.

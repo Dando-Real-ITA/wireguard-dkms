@@ -150,6 +150,7 @@ static void wg_receive_handshake_packet(struct wg_device *wg,
 	case cpu_to_le32(MESSAGE_HANDSHAKE_INITIATION): {
 		struct message_handshake_initiation *message =
 			(struct message_handshake_initiation *)skb->data;
+		struct endpoint endpoint;
 
 		if (packet_needs_cookie) {
 			wg_packet_send_handshake_cookie(wg, skb,
@@ -163,15 +164,17 @@ static void wg_receive_handshake_packet(struct wg_device *wg,
 			return;
 		}
 		wg_socket_set_peer_endpoint_from_skb(peer, skb);
+		wg_socket_get_peer_endpoint(peer, &endpoint);
 		net_dbg_ratelimited("%s: Receiving handshake initiation from peer %llu (%pISpfsc)\n",
 				    wg->dev->name, peer->internal_id,
-				    &peer->endpoint.addr);
+				    &endpoint.addr);
 		wg_packet_send_handshake_response(peer);
 		break;
 	}
 	case cpu_to_le32(MESSAGE_HANDSHAKE_RESPONSE): {
 		struct message_handshake_response *message =
 			(struct message_handshake_response *)skb->data;
+		struct endpoint endpoint;
 
 		if (packet_needs_cookie) {
 			wg_packet_send_handshake_cookie(wg, skb,
@@ -185,9 +188,10 @@ static void wg_receive_handshake_packet(struct wg_device *wg,
 			return;
 		}
 		wg_socket_set_peer_endpoint_from_skb(peer, skb);
+		wg_socket_get_peer_endpoint(peer, &endpoint);
 		net_dbg_ratelimited("%s: Receiving handshake response from peer %llu (%pISpfsc)\n",
 				    wg->dev->name, peer->internal_id,
-				    &peer->endpoint.addr);
+				    &endpoint.addr);
 		if (wg_noise_handshake_begin_session(&peer->handshake,
 						     &peer->keypairs)) {
 			wg_timers_session_derived(peer);
@@ -369,6 +373,7 @@ static void wg_packet_consume_data_done(struct wg_peer *peer,
 {
 	struct net_device *dev = peer->device->dev;
 	struct noise_keypair *keypair = PACKET_CB(skb)->keypair;
+	struct endpoint peer_endpoint;
 	u64 nonce = PACKET_CB(skb)->nonce;
 	unsigned int len, len_before_trim;
 
@@ -396,9 +401,10 @@ static void wg_packet_consume_data_done(struct wg_peer *peer,
 	/* A packet with length 0 is a keepalive packet */
 	if (unlikely(!skb->len)) {
 		update_rx_data_stats(peer, shard, message_data_len(0));
+		wg_socket_get_peer_endpoint(peer, &peer_endpoint);
 		net_dbg_ratelimited("%s: Receiving keepalive packet from peer %llu (%pISpfsc)\n",
 				    dev->name, peer->internal_id,
-				    &peer->endpoint.addr);
+				    &peer_endpoint.addr);
 		goto packet_processed;
 	}
 
@@ -453,21 +459,24 @@ static void wg_packet_consume_data_done(struct wg_peer *peer,
 	return;
 
 dishonest_packet_peer:
+	wg_socket_get_peer_endpoint(peer, &peer_endpoint);
 	net_dbg_skb_ratelimited("%s: Packet does not match receive policy (%pISc) from peer %llu (%pISpfsc)\n",
 				dev->name, skb, peer->internal_id,
-				&peer->endpoint.addr);
+				&peer_endpoint.addr);
 	DEV_STATS_INC(dev, rx_errors);
 	DEV_STATS_INC(dev, rx_frame_errors);
 	goto packet_processed;
 dishonest_packet_type:
+	wg_socket_get_peer_endpoint(peer, &peer_endpoint);
 	net_dbg_ratelimited("%s: Packet is neither ipv4 nor ipv6 from peer %llu (%pISpfsc)\n",
-			    dev->name, peer->internal_id, &peer->endpoint.addr);
+			    dev->name, peer->internal_id, &peer_endpoint.addr);
 	DEV_STATS_INC(dev, rx_errors);
 	DEV_STATS_INC(dev, rx_frame_errors);
 	goto packet_processed;
 dishonest_packet_size:
+	wg_socket_get_peer_endpoint(peer, &peer_endpoint);
 	net_dbg_ratelimited("%s: Packet has incorrect size from peer %llu (%pISpfsc)\n",
-			    dev->name, peer->internal_id, &peer->endpoint.addr);
+			    dev->name, peer->internal_id, &peer_endpoint.addr);
 	DEV_STATS_INC(dev, rx_errors);
 	DEV_STATS_INC(dev, rx_length_errors);
 	goto packet_processed;

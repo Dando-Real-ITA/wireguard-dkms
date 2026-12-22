@@ -54,14 +54,15 @@ unsigned int wg_socket_src_port_count(void)
 }
 
 static struct dst_cache *peer_endpoint_cache(struct wg_peer *peer,
-					      unsigned int port_index)
+					     struct wg_endpoint_state *state,
+					     unsigned int port_index)
 {
 	struct dst_cache *cache, *new_cache;
 	int ret = -ENOMEM;
 
-	if (port_index >= peer->endpoint_cache_count)
+	if (port_index >= state->cache_count)
 		return NULL;
-	cache = READ_ONCE(peer->endpoint_caches[port_index]);
+	cache = READ_ONCE(state->caches[port_index]);
 	if (cache)
 		return cache;
 
@@ -74,14 +75,14 @@ static struct dst_cache *peer_endpoint_cache(struct wg_peer *peer,
 		goto err;
 	}
 
-	spin_lock_bh(&peer->endpoint_cache_lock);
-	cache = peer->endpoint_caches[port_index];
+	spin_lock_bh(&state->cache_lock);
+	cache = state->caches[port_index];
 	if (!cache) {
-		WRITE_ONCE(peer->endpoint_caches[port_index], new_cache);
+		WRITE_ONCE(state->caches[port_index], new_cache);
 		cache = new_cache;
 		new_cache = NULL;
 	}
-	spin_unlock_bh(&peer->endpoint_cache_lock);
+	spin_unlock_bh(&state->cache_lock);
 	if (new_cache) {
 		dst_cache_destroy(new_cache);
 		kfree(new_cache);
@@ -93,7 +94,8 @@ err:
 	return NULL;
 }
 
-static int send4(struct wg_device *wg, struct sk_buff *skb,
+static int send4(struct wg_device *wg, struct wg_endpoint_state *state,
+		 struct sk_buff *skb,
 		 struct endpoint *endpoint, u8 ds, struct sock *sock,
 		 struct dst_cache *cache)
 {
@@ -127,6 +129,8 @@ static int send4(struct wg_device *wg, struct sk_buff *skb,
 						fl.saddr, RT_SCOPE_HOST))) {
 			endpoint->src4.s_addr = 0;
 			endpoint->src_if4 = 0;
+			if (state)
+				atomic_set(&state->src4_disabled, 1);
 			fl.saddr = 0;
 			if (cache)
 				dst_cache_reset(cache);
@@ -137,6 +141,8 @@ static int send4(struct wg_device *wg, struct sk_buff *skb,
 			     rt->dst.dev->ifindex != endpoint->src_if4)))) {
 			endpoint->src4.s_addr = 0;
 			endpoint->src_if4 = 0;
+			if (state)
+				atomic_set(&state->src4_disabled, 1);
 			fl.saddr = 0;
 			if (cache)
 				dst_cache_reset(cache);
@@ -166,7 +172,8 @@ out:
 	return ret;
 }
 
-static int send6(struct wg_device *wg, struct sk_buff *skb,
+static int send6(struct wg_device *wg, struct wg_endpoint_state *state,
+		 struct sk_buff *skb,
 		 struct endpoint *endpoint, u8 ds, struct sock *sock,
 		 struct dst_cache *cache, bool is_data)
 {
@@ -206,6 +213,8 @@ static int send6(struct wg_device *wg, struct sk_buff *skb,
 		if (unlikely(!ipv6_addr_any(&fl.saddr) &&
 			     !ipv6_chk_addr(sock_net(sock), &fl.saddr, NULL, 0))) {
 			endpoint->src6 = fl.saddr = in6addr_any;
+			if (state)
+				atomic_set(&state->src6_disabled, 1);
 			if (cache)
 				dst_cache_reset(cache);
 		}
@@ -241,12 +250,13 @@ int wg_socket_send_skb_to_peer(struct wg_peer *peer, struct sk_buff *skb, u8 ds,
 {
 	struct wg_device *wg = peer->device;
 	struct wg_socket_pool *pool;
+	struct wg_endpoint_state *state;
+	struct endpoint endpoint;
 	struct dst_cache *cache;
 	unsigned int port_index;
 	struct sock *sock;
 	int ret = -EAFNOSUPPORT;
 
-	read_lock_bh(&peer->endpoint_lock);
 	rcu_read_lock_bh();
 	pool = rcu_dereference_bh(wg->socket_pool);
 	if (unlikely(!pool)) {
@@ -254,21 +264,34 @@ int wg_socket_send_skb_to_peer(struct wg_peer *peer, struct sk_buff *skb, u8 ds,
 		dev_kfree_skb(skb);
 		goto out;
 	}
+	state = rcu_dereference_bh(peer->endpoint_state);
+	if (unlikely(!state)) {
+		dev_kfree_skb(skb);
+		goto out;
+	}
+	endpoint = state->endpoint;
+	if (endpoint.addr.sa_family == AF_INET &&
+	    atomic_read(&state->src4_disabled)) {
+		endpoint.src4.s_addr = 0;
+		endpoint.src_if4 = 0;
+	} else if (endpoint.addr.sa_family == AF_INET6 &&
+		   atomic_read(&state->src6_disabled)) {
+		endpoint.src6 = in6addr_any;
+	}
 	port_index = is_data && !READ_ONCE(peer->tx_single_port) ?
 		     skb_get_hash(skb) & (pool->count - 1) : 0;
-	cache = peer_endpoint_cache(peer, port_index);
-	if (peer->endpoint.addr.sa_family == AF_INET) {
+	cache = peer_endpoint_cache(peer, state, port_index);
+	if (endpoint.addr.sa_family == AF_INET) {
 		sock = pool->sock4[port_index];
-		ret = send4(wg, skb, &peer->endpoint, ds, sock, cache);
-	} else if (peer->endpoint.addr.sa_family == AF_INET6) {
+		ret = send4(wg, state, skb, &endpoint, ds, sock, cache);
+	} else if (endpoint.addr.sa_family == AF_INET6) {
 		sock = pool->sock6[port_index];
-		ret = send6(wg, skb, &peer->endpoint, ds, sock, cache, is_data);
+		ret = send6(wg, state, skb, &endpoint, ds, sock, cache, is_data);
 	} else {
 		dev_kfree_skb(skb);
 	}
 out:
 	rcu_read_unlock_bh();
-	read_unlock_bh(&peer->endpoint_lock);
 
 	return ret;
 }
@@ -316,10 +339,10 @@ int wg_socket_send_buffer_as_reply_to_skb(struct wg_device *wg,
 	rcu_read_lock_bh();
 	pool = rcu_dereference_bh(wg->socket_pool);
 	if (endpoint.addr.sa_family == AF_INET)
-		ret = send4(wg, skb, &endpoint, 0,
+		ret = send4(wg, NULL, skb, &endpoint, 0,
 			    pool ? pool->sock4[0] : NULL, NULL);
 	else if (endpoint.addr.sa_family == AF_INET6)
-		ret = send6(wg, skb, &endpoint, 0,
+		ret = send6(wg, NULL, skb, &endpoint, 0,
 			    pool ? pool->sock6[0] : NULL, NULL, false);
 	/* No other possibilities if the endpoint is valid, which it is,
 	 * as we checked above.
@@ -388,82 +411,138 @@ static bool endpoint_data_eq(const struct endpoint *a, const struct endpoint *b)
 	return unlikely(!a->addr.sa_family && !b->addr.sa_family);
 }
 
-static void reset_endpoint_caches(struct wg_peer *peer, bool now)
+static struct wg_endpoint_state *
+endpoint_state_alloc(struct wg_peer *peer, const struct endpoint *endpoint)
+{
+	struct wg_endpoint_state *state = kzalloc(sizeof(*state), GFP_ATOMIC);
+
+	if (!state)
+		return NULL;
+	state->caches = kcalloc(peer->endpoint_cache_count,
+				sizeof(*state->caches), GFP_ATOMIC);
+	if (!state->caches) {
+		kfree(state);
+		return NULL;
+	}
+	state->cache_count = peer->endpoint_cache_count;
+	state->endpoint = *endpoint;
+	spin_lock_init(&state->cache_lock);
+	atomic_set(&state->src4_disabled, 0);
+	atomic_set(&state->src6_disabled, 0);
+	return state;
+}
+
+void wg_socket_endpoint_state_free(struct wg_endpoint_state *state)
 {
 	unsigned int i;
 
-	for (i = 0; i < peer->endpoint_cache_count; ++i) {
-		struct dst_cache *cache =
-			READ_ONCE(peer->endpoint_caches[i]);
-
-		if (!cache)
+	if (!state)
+		return;
+	for (i = 0; i < state->cache_count; ++i) {
+		if (!state->caches[i])
 			continue;
-		if (now)
-			dst_cache_reset_now(cache);
-		else
-			dst_cache_reset(cache);
+		dst_cache_destroy(state->caches[i]);
+		kfree(state->caches[i]);
+	}
+	kfree(state->caches);
+	kfree(state);
+}
+
+static void endpoint_state_free_rcu(struct rcu_head *rcu)
+{
+	struct wg_endpoint_state *state =
+		container_of(rcu, struct wg_endpoint_state, rcu);
+
+	wg_socket_endpoint_state_free(state);
+}
+
+void wg_socket_get_peer_endpoint(struct wg_peer *peer,
+				 struct endpoint *endpoint)
+{
+	struct wg_endpoint_state *state;
+
+	rcu_read_lock_bh();
+	state = rcu_dereference_bh(peer->endpoint_state);
+	if (state)
+		*endpoint = state->endpoint;
+	else
+		memset(endpoint, 0, sizeof(*endpoint));
+	rcu_read_unlock_bh();
+}
+
+static void wg_socket_update_peer_endpoint(struct wg_peer *peer,
+					   const struct endpoint *endpoint,
+					   bool from_data)
+{
+	struct wg_endpoint_state *old_state, *new_state;
+	struct endpoint updated;
+
+	for (;;) {
+		rcu_read_lock_bh();
+		old_state = rcu_dereference_bh(peer->endpoint_state);
+		updated = *endpoint;
+		if (from_data) {
+			if (old_state &&
+			    endpoint_data_eq(endpoint, &old_state->endpoint)) {
+				rcu_read_unlock_bh();
+				return;
+			}
+			if (old_state &&
+			    endpoint_same_ip(endpoint, &old_state->endpoint)) {
+				if (endpoint->addr.sa_family == AF_INET)
+					updated.addr4.sin_port =
+						old_state->endpoint.addr4.sin_port;
+				else
+					updated.addr6.sin6_port =
+						old_state->endpoint.addr6.sin6_port;
+			}
+		} else if (old_state &&
+			   endpoint_eq(endpoint, &old_state->endpoint)) {
+			rcu_read_unlock_bh();
+			return;
+		}
+
+		new_state = endpoint_state_alloc(peer, &updated);
+		if (unlikely(!new_state)) {
+			rcu_read_unlock_bh();
+			pr_warn_ratelimited("%s: Unable to allocate endpoint state for peer %llu\n",
+					    peer->device->dev->name,
+					    peer->internal_id);
+			return;
+		}
+
+		spin_lock_bh(&peer->endpoint_lock);
+		if (old_state != rcu_dereference_protected(peer->endpoint_state,
+							lockdep_is_held(&peer->endpoint_lock))) {
+			spin_unlock_bh(&peer->endpoint_lock);
+			rcu_read_unlock_bh();
+			wg_socket_endpoint_state_free(new_state);
+			continue;
+		}
+		rcu_assign_pointer(peer->endpoint_state, new_state);
+		spin_unlock_bh(&peer->endpoint_lock);
+		rcu_read_unlock_bh();
+
+		if (old_state)
+			call_rcu(&old_state->rcu, endpoint_state_free_rcu);
+		return;
 	}
 }
 
 void wg_socket_set_peer_endpoint(struct wg_peer *peer,
 				 const struct endpoint *endpoint)
 {
-	/* First we check unlocked, in order to optimize, since it's pretty rare
-	 * that an endpoint will change. If we happen to be mid-write, and two
-	 * CPUs wind up writing the same thing or something slightly different,
-	 * it doesn't really matter much either.
-	 */
-	if (endpoint_eq(endpoint, &peer->endpoint))
+	if (endpoint->addr.sa_family != AF_INET &&
+	    (!IS_ENABLED(CONFIG_IPV6) ||
+	     endpoint->addr.sa_family != AF_INET6))
 		return;
-	write_lock_bh(&peer->endpoint_lock);
-	if (endpoint->addr.sa_family == AF_INET) {
-		peer->endpoint.addr4 = endpoint->addr4;
-		peer->endpoint.src4 = endpoint->src4;
-		peer->endpoint.src_if4 = endpoint->src_if4;
-	} else if (IS_ENABLED(CONFIG_IPV6) && endpoint->addr.sa_family == AF_INET6) {
-		peer->endpoint.addr6 = endpoint->addr6;
-		peer->endpoint.src6 = endpoint->src6;
-	} else {
-		goto out;
-	}
-	reset_endpoint_caches(peer, false);
-out:
-	write_unlock_bh(&peer->endpoint_lock);
+	wg_socket_update_peer_endpoint(peer, endpoint, false);
 }
 
 void wg_socket_set_peer_endpoint_from_data(struct wg_peer *peer,
 					   const struct endpoint *endpoint)
 {
-	if (endpoint_data_eq(endpoint, &peer->endpoint))
-		return;
-	write_lock_bh(&peer->endpoint_lock);
-	if (endpoint_same_ip(endpoint, &peer->endpoint)) {
-		if (endpoint->addr.sa_family == AF_INET) {
-			__be16 port = peer->endpoint.addr4.sin_port;
-
-			peer->endpoint.addr4 = endpoint->addr4;
-			peer->endpoint.addr4.sin_port = port;
-			peer->endpoint.src4 = endpoint->src4;
-			peer->endpoint.src_if4 = endpoint->src_if4;
-		} else if (IS_ENABLED(CONFIG_IPV6) &&
-			   endpoint->addr.sa_family == AF_INET6) {
-			__be16 port = peer->endpoint.addr6.sin6_port;
-
-			peer->endpoint.addr6 = endpoint->addr6;
-			peer->endpoint.addr6.sin6_port = port;
-			peer->endpoint.src6 = endpoint->src6;
-		}
-	} else if (endpoint->addr.sa_family == AF_INET) {
-		peer->endpoint.addr4 = endpoint->addr4;
-		peer->endpoint.src4 = endpoint->src4;
-		peer->endpoint.src_if4 = endpoint->src_if4;
-	} else if (IS_ENABLED(CONFIG_IPV6) &&
-		   endpoint->addr.sa_family == AF_INET6) {
-		peer->endpoint.addr6 = endpoint->addr6;
-		peer->endpoint.src6 = endpoint->src6;
-	}
-	reset_endpoint_caches(peer, false);
-	write_unlock_bh(&peer->endpoint_lock);
+	wg_socket_update_peer_endpoint(peer, endpoint, true);
 }
 
 void wg_socket_set_peer_endpoint_from_skb(struct wg_peer *peer,
@@ -477,10 +556,40 @@ void wg_socket_set_peer_endpoint_from_skb(struct wg_peer *peer,
 
 void wg_socket_clear_peer_endpoint_src(struct wg_peer *peer)
 {
-	write_lock_bh(&peer->endpoint_lock);
-	memset(&peer->endpoint.src6, 0, sizeof(peer->endpoint.src6));
-	reset_endpoint_caches(peer, true);
-	write_unlock_bh(&peer->endpoint_lock);
+	struct wg_endpoint_state *old_state, *new_state;
+	struct endpoint endpoint;
+
+	for (;;) {
+		rcu_read_lock_bh();
+		old_state = rcu_dereference_bh(peer->endpoint_state);
+		if (!old_state) {
+			rcu_read_unlock_bh();
+			return;
+		}
+		endpoint = old_state->endpoint;
+		memset(&endpoint.src6, 0, sizeof(endpoint.src6));
+		new_state = endpoint_state_alloc(peer, &endpoint);
+		if (unlikely(!new_state)) {
+			rcu_read_unlock_bh();
+			pr_warn_ratelimited("%s: Unable to clear endpoint source for peer %llu\n",
+					    peer->device->dev->name,
+					    peer->internal_id);
+			return;
+		}
+		spin_lock_bh(&peer->endpoint_lock);
+		if (old_state != rcu_dereference_protected(peer->endpoint_state,
+							lockdep_is_held(&peer->endpoint_lock))) {
+			spin_unlock_bh(&peer->endpoint_lock);
+			rcu_read_unlock_bh();
+			wg_socket_endpoint_state_free(new_state);
+			continue;
+		}
+		rcu_assign_pointer(peer->endpoint_state, new_state);
+		spin_unlock_bh(&peer->endpoint_lock);
+		rcu_read_unlock_bh();
+		call_rcu(&old_state->rcu, endpoint_state_free_rcu);
+		return;
+	}
 }
 
 static int wg_receive(struct sock *sk, struct sk_buff *skb)

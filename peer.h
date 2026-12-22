@@ -14,6 +14,7 @@
 #include <linux/netfilter.h>
 #include <linux/spinlock.h>
 #include <linux/kref.h>
+#include <linux/rcupdate.h>
 #include <linux/u64_stats_sync.h>
 #include <net/dst_cache.h>
 
@@ -61,6 +62,16 @@ struct endpoint {
 	};
 };
 
+struct wg_endpoint_state {
+	struct rcu_head rcu;
+	struct endpoint endpoint;
+	struct dst_cache **caches;
+	unsigned int cache_count;
+	spinlock_t cache_lock;
+	atomic_t src4_disabled;
+	atomic_t src6_disabled;
+};
+
 /* Jiffies of the latest authenticated packet events, for timer coalescing. */
 struct wg_timer_stamps {
 	unsigned long tx, rx, data_tx, data_rx, traversal;
@@ -93,16 +104,14 @@ struct wg_peer {
 	struct sk_buff_head staged_packet_queue;
 	bool is_dead;
 	struct noise_keypairs keypairs;
-	struct endpoint endpoint;
-	struct dst_cache **endpoint_caches;
+	struct wg_endpoint_state __rcu *endpoint_state;
 	unsigned int endpoint_cache_count;
 	/* Set once the peer sends data to one of our extra source ports, as
 	 * stock WireGuard does after roaming to them. Spraying such a peer's
 	 * single stream over our ports would reorder it, so use only port 0.
 	 */
 	bool tx_single_port;
-	spinlock_t endpoint_cache_lock;
-	rwlock_t endpoint_lock;
+	spinlock_t endpoint_lock;
 	struct noise_handshake handshake;
 	atomic64_t last_sent_handshake;
 	struct work_struct transmit_handshake_work, clear_peer_work;

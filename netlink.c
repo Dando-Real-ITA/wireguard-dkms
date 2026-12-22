@@ -148,11 +148,11 @@ static u64 peer_rx_bytes(const struct wg_peer *peer)
 static int
 get_peer(struct wg_peer *peer, struct sk_buff *skb, struct dump_ctx *ctx)
 {
-
 	struct nlattr *allowedips_nest, *allowedroutes_nest;
 	struct nlattr *peer_nest = nla_nest_start(skb, 0);
 	struct allowedips_node *allowedips_node = ctx->next_allowedip;
 	struct allowedroute *allowedroute = ctx->next_allowedroute;
+	struct endpoint endpoint;
 	bool fail;
 
 	if (!peer_nest)
@@ -190,16 +190,15 @@ get_peer(struct wg_peer *peer, struct sk_buff *skb, struct dump_ctx *ctx)
 		    nla_put_u32(skb, WGPEER_A_PROTOCOL_VERSION, 1))
 			goto err;
 
-		read_lock_bh(&peer->endpoint_lock);
-		if (peer->endpoint.addr.sa_family == AF_INET)
+		wg_socket_get_peer_endpoint(peer, &endpoint);
+		if (endpoint.addr.sa_family == AF_INET)
 			fail = nla_put(skb, WGPEER_A_ENDPOINT,
-				       sizeof(peer->endpoint.addr4),
-				       &peer->endpoint.addr4);
-		else if (peer->endpoint.addr.sa_family == AF_INET6)
+				       sizeof(endpoint.addr4),
+				       &endpoint.addr4);
+		else if (endpoint.addr.sa_family == AF_INET6)
 			fail = nla_put(skb, WGPEER_A_ENDPOINT,
-				       sizeof(peer->endpoint.addr6),
-				       &peer->endpoint.addr6);
-		read_unlock_bh(&peer->endpoint_lock);
+				       sizeof(endpoint.addr6),
+				       &endpoint.addr6);
 		if (fail)
 			goto err;
 		allowedips_node =

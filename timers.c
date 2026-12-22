@@ -238,11 +238,13 @@ static void wg_expired_retransmit_handshake(struct timer_list *timer)
 {
 	struct wg_peer *peer = timer_container_of(peer, timer,
 						  timer_retransmit_handshake);
+	struct endpoint endpoint;
 
+	wg_socket_get_peer_endpoint(peer, &endpoint);
 	if (peer->timer_handshake_attempts > MAX_TIMER_HANDSHAKES) {
 		pr_debug("%s: Handshake for peer %llu (%pISpfsc) did not complete after %d attempts, giving up\n",
 			 peer->device->dev->name, peer->internal_id,
-			 &peer->endpoint.addr, (int)MAX_TIMER_HANDSHAKES + 2);
+			 &endpoint.addr, (int)MAX_TIMER_HANDSHAKES + 2);
 
 		timer_delete(&peer->timer_send_keepalive);
 		/* We drop all packets without a keypair and don't try again,
@@ -260,7 +262,7 @@ static void wg_expired_retransmit_handshake(struct timer_list *timer)
 		++peer->timer_handshake_attempts;
 		pr_debug("%s: Handshake for peer %llu (%pISpfsc) did not complete after %d seconds, retrying (try %d)\n",
 			 peer->device->dev->name, peer->internal_id,
-			 &peer->endpoint.addr, (int)REKEY_TIMEOUT,
+			 &endpoint.addr, (int)REKEY_TIMEOUT,
 			 peer->timer_handshake_attempts + 1);
 
 		/* We clear the endpoint address src address, in case this is
@@ -302,6 +304,7 @@ static void wg_expired_new_handshake(struct timer_list *timer)
 {
 	struct wg_peer *peer = timer_container_of(peer, timer,
 						  timer_new_handshake);
+	struct endpoint endpoint;
 	bool answered;
 
 	/* Any receive since the triggering send answers it, even if its batch
@@ -315,9 +318,10 @@ static void wg_expired_new_handshake(struct timer_list *timer)
 	if (answered)
 		return;
 
+	wg_socket_get_peer_endpoint(peer, &endpoint);
 	pr_debug("%s: Retrying handshake with peer %llu (%pISpfsc) because we stopped hearing back after %d seconds\n",
 		 peer->device->dev->name, peer->internal_id,
-		 &peer->endpoint.addr, (int)(KEEPALIVE_TIMEOUT + REKEY_TIMEOUT));
+		 &endpoint.addr, (int)(KEEPALIVE_TIMEOUT + REKEY_TIMEOUT));
 	/* We clear the endpoint address src address, in case this is the cause
 	 * of trouble.
 	 */
@@ -347,10 +351,12 @@ static void wg_queued_expired_zero_key_material(struct work_struct *work)
 {
 	struct wg_peer *peer = container_of(work, struct wg_peer,
 					    clear_peer_work);
+	struct endpoint endpoint;
 
+	wg_socket_get_peer_endpoint(peer, &endpoint);
 	pr_debug("%s: Zeroing out all keys for peer %llu (%pISpfsc), since we haven't received a new one in %d seconds\n",
 		 peer->device->dev->name, peer->internal_id,
-		 &peer->endpoint.addr, (int)REJECT_AFTER_TIME * 3);
+		 &endpoint.addr, (int)REJECT_AFTER_TIME * 3);
 	wg_noise_handshake_clear(&peer->handshake);
 	wg_noise_keypairs_clear(&peer->keypairs);
 	wg_peer_put(peer);
