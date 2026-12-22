@@ -254,7 +254,8 @@ int wg_socket_send_skb_to_peer(struct wg_peer *peer, struct sk_buff *skb, u8 ds,
 		dev_kfree_skb(skb);
 		goto out;
 	}
-	port_index = is_data ? skb_get_hash(skb) & (pool->count - 1) : 0;
+	port_index = is_data && !READ_ONCE(peer->tx_single_port) ?
+		     skb_get_hash(skb) & (pool->count - 1) : 0;
 	cache = peer_endpoint_cache(peer, port_index);
 	if (peer->endpoint.addr.sa_family == AF_INET) {
 		sock = pool->sock4[port_index];

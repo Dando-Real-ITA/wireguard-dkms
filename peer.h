@@ -94,6 +94,11 @@ struct wg_peer {
 	struct endpoint endpoint;
 	struct dst_cache **endpoint_caches;
 	unsigned int endpoint_cache_count;
+	/* Set once the peer sends data to one of our extra source ports, as
+	 * stock WireGuard does after roaming to them. Spraying such a peer's
+	 * single stream over our ports would reorder it, so use only port 0.
+	 */
+	bool tx_single_port;
 	spinlock_t endpoint_cache_lock;
 	rwlock_t endpoint_lock;
 	struct noise_handshake handshake;

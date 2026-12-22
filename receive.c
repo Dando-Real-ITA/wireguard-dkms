@@ -839,6 +839,14 @@ int wg_packet_rx_poll(struct napi_struct *napi, int budget)
 				DEV_STATS_INC(peer->device->dev, rx_dropped);
 				goto next;
 			}
+			if (unlikely(udp_hdr(skb)->dest !=
+				     htons(READ_ONCE(peer->device->incoming_port)) &&
+				     !READ_ONCE(peer->tx_single_port))) {
+				WRITE_ONCE(peer->tx_single_port, true);
+				net_dbg_ratelimited("%s: Peer %llu roams to our extra source ports; sending its data from the listen port only\n",
+						    peer->device->dev->name,
+						    peer->internal_id);
+			}
 
 			wg_reset_packet(skb, false);
 			wg_packet_consume_data_done(peer, shard, skb, &endpoint);

@@ -95,6 +95,14 @@ port. The outer source IP remains selected by the normal route and endpoint
 logic. The wire format is unchanged, so stock peers remain interoperable; this
 parameter controls only this module's outbound data.
 
+Stock WireGuard updates a peer's endpoint port from every authenticated packet,
+so it would send its single in-order stream to whichever of our ports it heard
+from last, and the receiver would see it reordered across RSS queues. Peers
+running this module keep the configured endpoint port. When a peer's data
+arrives on a port other than the listen port, the module therefore treats that
+peer as roaming and sends all its data from the listen port, for the lifetime
+of the peer.
+
 Set the module parameter at load time to adjust or disable the pool:
 
 ```sh
