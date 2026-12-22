@@ -44,6 +44,20 @@ static bool wg_peer_tx_seq_can_assign(struct wg_peer *peer, unsigned int packets
 	       packets <= MAX_INFLIGHT_PACKETS - outstanding;
 }
 
+static bool wg_packet_reserve_nonces(atomic64_t *counter, unsigned int packets,
+				      u64 *first)
+{
+	u64 next = atomic64_read(counter);
+
+	if (unlikely(next >= REJECT_AFTER_MESSAGES ||
+		     packets > REJECT_AFTER_MESSAGES - next))
+		return false;
+	/* TX sequence locking serializes writers; rekey checks read atomically. */
+	atomic64_set(counter, next + packets);
+	*first = next;
+	return true;
+}
+
 static void wg_packet_tx_sequence_complete(struct wg_tx_shard *shard)
 {
 	struct wg_peer *peer = shard->peer;
@@ -59,6 +73,22 @@ static void wg_packet_tx_sequence_complete(struct wg_tx_shard *shard)
 }
 
 #ifdef DEBUG
+static bool __init wg_packet_tx_nonce_selftest(void)
+{
+	atomic64_t counter = ATOMIC64_INIT(REJECT_AFTER_MESSAGES - 3);
+	u64 first;
+
+	if (wg_packet_reserve_nonces(&counter, 2, &first) &&
+	    first == REJECT_AFTER_MESSAGES - 3 &&
+	    !wg_packet_reserve_nonces(&counter, 2, &first) &&
+	    wg_packet_reserve_nonces(&counter, 1, &first) &&
+	    first == REJECT_AFTER_MESSAGES - 1 &&
+	    !wg_packet_reserve_nonces(&counter, 1, &first))
+		return true;
+	pr_err("TX nonce reservation self-test: FAIL\n");
+	return false;
+}
+
 bool __init wg_packet_tx_sequence_selftest(void)
 {
 	struct wg_tx_shard shards[2] = { };
@@ -84,7 +114,7 @@ bool __init wg_packet_tx_sequence_selftest(void)
 	if (!wg_peer_tx_seq_can_assign(peer, 2))
 		goto fail;
 	kfree(peer);
-	return true;
+	return wg_packet_tx_nonce_selftest();
 fail:
 	kfree(peer);
 	pr_err("TX counter-distance self-test: FAIL\n");
@@ -450,6 +480,7 @@ void wg_packet_send_staged_packets(struct wg_peer *peer)
 	struct sk_buff *shard_tails[WG_TX_MAX_SHARDS] = { };
 	unsigned int shard_packets[WG_TX_MAX_SHARDS] = { };
 	unsigned int shard_index, i, packet_count;
+	u64 nonce;
 
 	/* Steal the current queue into our local one. */
 	__skb_queue_head_init(&packets);
@@ -469,11 +500,17 @@ void wg_packet_send_staged_packets(struct wg_peer *peer)
 	if (unlikely(!READ_ONCE(keypair->sending.is_valid)))
 		goto out_nokey;
 	if (unlikely(wg_birthdate_has_expired(keypair->sending.birthdate,
-					      REJECT_AFTER_TIME)))
-		goto out_invalid;
+					      REJECT_AFTER_TIME))) {
+		WRITE_ONCE(keypair->sending.is_valid, false);
+		goto out_nokey;
+	}
 
 	packet_count = skb_queue_len(&packets);
 	spin_lock_bh(&peer->tx_seq_lock);
+	if (unlikely(!READ_ONCE(keypair->sending.is_valid))) {
+		spin_unlock_bh(&peer->tx_seq_lock);
+		goto out_nokey;
+	}
 	if (unlikely(!wg_peer_tx_seq_can_assign(peer, packet_count))) {
 		spin_unlock_bh(&peer->tx_seq_lock);
 		DEV_STATS_ADD(peer->device->dev, tx_dropped, packet_count);
@@ -482,23 +519,19 @@ void wg_packet_send_staged_packets(struct wg_peer *peer)
 		return;
 	}
 
-	/* After we know we have a somewhat valid key, we now try to assign
-	 * nonces to all of the packets in the queue. If we can't assign nonces
-	 * for all of them, we just consider it a failure and wait for the next
-	 * handshake.
-	 */
-	skb_queue_walk(&packets, skb) {
+	if (!wg_packet_reserve_nonces(&keypair->sending_counter, packet_count,
+				      &nonce)) {
+		WRITE_ONCE(keypair->sending.is_valid, false);
+		spin_unlock_bh(&peer->tx_seq_lock);
+		goto out_nokey;
+	}
+
+	while ((skb = __skb_dequeue(&packets)) != NULL) {
 		/* 0 for no outer TOS: no leak. TODO: at some later point, we
 		 * might consider using flowi->tos as outer instead.
 		 */
 		PACKET_CB(skb)->ds = ip_tunnel_ecn_encap(0, ip_hdr(skb), skb);
-		PACKET_CB(skb)->nonce =
-				atomic64_inc_return(&keypair->sending_counter) - 1;
-		if (unlikely(PACKET_CB(skb)->nonce >= REJECT_AFTER_MESSAGES))
-			goto out_invalid_locked;
-	}
-
-	while ((skb = __skb_dequeue(&packets)) != NULL) {
+		PACKET_CB(skb)->nonce = nonce++;
 		shard_index = skb->len ?
 			skb_get_hash(skb) & (peer->tx_shard_count - 1) : 0;
 		skb_mark_not_on_list(skb);
@@ -542,10 +575,6 @@ void wg_packet_send_staged_packets(struct wg_peer *peer)
 	wg_noise_keypair_put(keypair, false);
 	return;
 
-out_invalid_locked:
-	spin_unlock_bh(&peer->tx_seq_lock);
-out_invalid:
-	WRITE_ONCE(keypair->sending.is_valid, false);
 out_nokey:
 	wg_noise_keypair_put(keypair, false);
 
