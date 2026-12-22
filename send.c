@@ -73,6 +73,8 @@ static void wg_packet_tx_sequence_complete(struct wg_tx_shard *shard)
 }
 
 #ifdef DEBUG
+static bool __init wg_packet_staged_queue_selftest(void);
+
 static bool __init wg_packet_tx_nonce_selftest(void)
 {
 	atomic64_t counter = ATOMIC64_INIT(REJECT_AFTER_MESSAGES - 3);
@@ -114,7 +116,8 @@ bool __init wg_packet_tx_sequence_selftest(void)
 	if (!wg_peer_tx_seq_can_assign(peer, 2))
 		goto fail;
 	kfree(peer);
-	return wg_packet_tx_nonce_selftest();
+	return wg_packet_tx_nonce_selftest() &&
+	       wg_packet_staged_queue_selftest();
 fail:
 	kfree(peer);
 	pr_err("TX counter-distance self-test: FAIL\n");
@@ -325,8 +328,17 @@ void wg_packet_send_keepalive(struct wg_peer *peer)
 {
 	struct sk_buff *skb;
 	struct endpoint endpoint;
+	unsigned int i;
+	bool staged_queue_empty = true;
 
-	if (skb_queue_empty_lockless(&peer->staged_packet_queue)) {
+	for (i = 0; i < peer->tx_shard_count; ++i) {
+		if (!skb_queue_empty_lockless(&peer->staged_packet_queues[i])) {
+			staged_queue_empty = false;
+			break;
+		}
+	}
+
+	if (staged_queue_empty) {
 		skb = alloc_skb(DATA_PACKET_HEAD_ROOM + MESSAGE_MINIMUM_LENGTH,
 				GFP_ATOMIC);
 		if (unlikely(!skb))
@@ -334,11 +346,12 @@ void wg_packet_send_keepalive(struct wg_peer *peer)
 		skb_reserve(skb, DATA_PACKET_HEAD_ROOM);
 		skb->dev = peer->device->dev;
 		PACKET_CB(skb)->mtu = skb->dev->mtu;
-		skb_queue_tail(&peer->staged_packet_queue, skb);
+		wg_packet_stage_packets(peer, 0, skb);
 		wg_socket_get_peer_endpoint(peer, &endpoint);
 		net_dbg_ratelimited("%s: Sending keepalive packet to peer %llu (%pISpfsc)\n",
 				    peer->device->dev->name, peer->internal_id,
 				    &endpoint.addr);
+		return;
 	}
 
 	wg_packet_send_staged_packets(peer);
@@ -464,29 +477,152 @@ err:
 
 void wg_packet_purge_staged_packets(struct wg_peer *peer)
 {
-	spin_lock_bh(&peer->staged_packet_queue.lock);
-	DEV_STATS_ADD(peer->device->dev, tx_dropped,
-		      peer->staged_packet_queue.qlen);
-	__skb_queue_purge(&peer->staged_packet_queue);
-	spin_unlock_bh(&peer->staged_packet_queue.lock);
+	unsigned int i;
+
+	for (i = 0; i < peer->tx_shard_count; ++i) {
+		struct sk_buff_head *queue = &peer->staged_packet_queues[i];
+
+		spin_lock_bh(&queue->lock);
+		DEV_STATS_ADD(peer->device->dev, tx_dropped, queue->qlen);
+		__skb_queue_purge(queue);
+		spin_unlock_bh(&queue->lock);
+	}
 }
 
-void wg_packet_send_staged_packets(struct wg_peer *peer)
+static unsigned int wg_packet_stage_list(struct sk_buff_head *queue,
+					 struct sk_buff *first)
+{
+	struct sk_buff *skb, *next;
+	unsigned int incoming = 0, dropped = 0;
+
+	for (skb = first; skb; skb = skb->next)
+		++incoming;
+
+	spin_lock_bh(&queue->lock);
+	while (skb_queue_len(queue) >
+	       (incoming >= MAX_STAGED_PACKETS ? 0 :
+		MAX_STAGED_PACKETS - incoming)) {
+		dev_kfree_skb(__skb_dequeue(queue));
+		++dropped;
+	}
+	while (incoming > MAX_STAGED_PACKETS) {
+		skb = first;
+		first = skb->next;
+		skb_mark_not_on_list(skb);
+		dev_kfree_skb(skb);
+		--incoming;
+		++dropped;
+	}
+	skb_list_walk_safe(first, skb, next) {
+		skb_mark_not_on_list(skb);
+		__skb_queue_tail(queue, skb);
+	}
+	spin_unlock_bh(&queue->lock);
+	return dropped;
+}
+
+#ifdef DEBUG
+static bool __init wg_packet_staged_queue_selftest(void)
+{
+	struct sk_buff_head queues[2];
+	struct sk_buff *first = NULL, *tail = NULL, *skb;
+	unsigned int i, dropped;
+	bool passed = false;
+
+	skb_queue_head_init(&queues[0]);
+	skb_queue_head_init(&queues[1]);
+	for (i = 0; i <= MAX_STAGED_PACKETS; ++i) {
+		skb = alloc_skb(0, GFP_KERNEL);
+		if (!skb)
+			goto out;
+		skb_mark_not_on_list(skb);
+		skb->mark = i;
+		if (tail)
+			tail->next = skb;
+		else
+			first = skb;
+		tail = skb;
+	}
+
+	dropped = wg_packet_stage_list(&queues[0], first);
+	first = NULL;
+	if (dropped != 1 || skb_queue_len(&queues[0]) != MAX_STAGED_PACKETS ||
+	    skb_peek(&queues[0])->mark != 1 ||
+	    skb_peek_tail(&queues[0])->mark != MAX_STAGED_PACKETS)
+		goto out;
+
+	skb = alloc_skb(0, GFP_KERNEL);
+	if (!skb)
+		goto out;
+	skb_mark_not_on_list(skb);
+	skb->mark = 0;
+	if (wg_packet_stage_list(&queues[1], skb) ||
+	    skb_queue_len(&queues[1]) != 1 ||
+	    skb_queue_len(&queues[0]) != MAX_STAGED_PACKETS ||
+	    skb_peek(&queues[0])->mark != 1)
+		goto out;
+
+	skb = alloc_skb(0, GFP_KERNEL);
+	if (!skb)
+		goto out;
+	skb_mark_not_on_list(skb);
+	skb->mark = MAX_STAGED_PACKETS + 1;
+	if (wg_packet_stage_list(&queues[0], skb) != 1 ||
+	    skb_queue_len(&queues[0]) != MAX_STAGED_PACKETS ||
+	    skb_peek(&queues[0])->mark != 2 ||
+	    skb_peek_tail(&queues[0])->mark != MAX_STAGED_PACKETS + 1)
+		goto out;
+
+	tail = NULL;
+	for (i = 0; i <= MAX_STAGED_PACKETS + 1; ++i) {
+		skb = alloc_skb(0, GFP_KERNEL);
+		if (!skb)
+			goto out;
+		skb_mark_not_on_list(skb);
+		skb->mark = 2 * MAX_STAGED_PACKETS + i;
+		if (tail)
+			tail->next = skb;
+		else
+			first = skb;
+		tail = skb;
+	}
+	dropped = wg_packet_stage_list(&queues[0], first);
+	first = NULL;
+	if (dropped != MAX_STAGED_PACKETS + 2 ||
+	    skb_queue_len(&queues[0]) != MAX_STAGED_PACKETS ||
+	    skb_peek(&queues[0])->mark != 2 * MAX_STAGED_PACKETS + 2 ||
+	    skb_peek_tail(&queues[0])->mark != 3 * MAX_STAGED_PACKETS + 1)
+	goto out;
+
+	passed = true;
+out:
+	kfree_skb_list(first);
+	__skb_queue_purge(&queues[0]);
+	__skb_queue_purge(&queues[1]);
+	if (!passed)
+		pr_err("Staged packet shard self-test: FAIL\n");
+	return passed;
+}
+#endif
+
+static void wg_packet_send_staged_packets_shard(struct wg_peer *peer,
+						 unsigned int shard_index)
 {
 	struct noise_keypair *keypair;
 	struct sk_buff_head packets;
+	struct sk_buff_head *staged_queue = &peer->staged_packet_queues[shard_index];
 	struct sk_buff *skb;
 	struct sk_buff *shard_heads[WG_TX_MAX_SHARDS] = { };
 	struct sk_buff *shard_tails[WG_TX_MAX_SHARDS] = { };
 	unsigned int shard_packets[WG_TX_MAX_SHARDS] = { };
-	unsigned int shard_index, i, packet_count;
+	unsigned int packet_shard_index, i, packet_count;
 	u64 nonce;
 
 	/* Steal the current queue into our local one. */
 	__skb_queue_head_init(&packets);
-	spin_lock_bh(&peer->staged_packet_queue.lock);
-	skb_queue_splice_init(&peer->staged_packet_queue, &packets);
-	spin_unlock_bh(&peer->staged_packet_queue.lock);
+	spin_lock_bh(&staged_queue->lock);
+	skb_queue_splice_init(staged_queue, &packets);
+	spin_unlock_bh(&staged_queue->lock);
 	if (unlikely(skb_queue_empty(&packets)))
 		return;
 
@@ -532,17 +668,17 @@ void wg_packet_send_staged_packets(struct wg_peer *peer)
 		 */
 		PACKET_CB(skb)->ds = ip_tunnel_ecn_encap(0, ip_hdr(skb), skb);
 		PACKET_CB(skb)->nonce = nonce++;
-		shard_index = skb->len ?
+		packet_shard_index = skb->len ?
 			skb_get_hash(skb) & (peer->tx_shard_count - 1) : 0;
 		skb_mark_not_on_list(skb);
-		PACKET_CB(skb)->tx_shard = shard_index;
+		PACKET_CB(skb)->tx_shard = packet_shard_index;
 		PACKET_CB(skb)->tx_seq = peer->tx_seq_next++;
-		if (shard_tails[shard_index])
-			shard_tails[shard_index]->next = skb;
+		if (shard_tails[packet_shard_index])
+			shard_tails[packet_shard_index]->next = skb;
 		else
-			shard_heads[shard_index] = skb;
-		shard_tails[shard_index] = skb;
-		++shard_packets[shard_index];
+			shard_heads[packet_shard_index] = skb;
+		shard_tails[packet_shard_index] = skb;
+		++shard_packets[packet_shard_index];
 	}
 
 	for (i = 0; i < peer->tx_shard_count; ++i) {
@@ -583,17 +719,45 @@ out_nokey:
 	 */
 	skb_queue_walk(&packets, skb)
 		skb_orphan(skb);
-	/* Then we put them back on the top of the queue. We're not too
-	 * concerned about accidentally getting things a little out of order if
-	 * packets are being added really fast, because this queue is for before
-	 * packets can even be sent and it's small anyway.
+	/* Restore the batch at the head so packets staged during the key check
+	 * remain behind it in this shard's FIFO.
 	 */
-	spin_lock_bh(&peer->staged_packet_queue.lock);
-	skb_queue_splice(&packets, &peer->staged_packet_queue);
-	spin_unlock_bh(&peer->staged_packet_queue.lock);
+	spin_lock_bh(&staged_queue->lock);
+	skb_queue_splice(&packets, staged_queue);
+	spin_unlock_bh(&staged_queue->lock);
 
 	/* If we're exiting because there's something wrong with the key, it
 	 * means we should initiate a new handshake.
 	 */
 	wg_packet_send_queued_handshake_initiation(peer, false);
+}
+
+void wg_packet_stage_packets(struct wg_peer *peer, unsigned int shard_index,
+			     struct sk_buff *first)
+{
+	struct sk_buff *skb;
+	unsigned int dropped;
+
+	if (WARN_ON_ONCE(shard_index >= peer->tx_shard_count)) {
+		dropped = 0;
+		for (skb = first; skb; skb = skb->next)
+			++dropped;
+		DEV_STATS_ADD(peer->device->dev, tx_dropped, dropped);
+		kfree_skb_list(first);
+		return;
+	}
+
+	dropped = wg_packet_stage_list(&peer->staged_packet_queues[shard_index],
+				       first);
+	if (dropped)
+		DEV_STATS_ADD(peer->device->dev, tx_dropped, dropped);
+	wg_packet_send_staged_packets_shard(peer, shard_index);
+}
+
+void wg_packet_send_staged_packets(struct wg_peer *peer)
+{
+	unsigned int i;
+
+	for (i = 0; i < peer->tx_shard_count; ++i)
+		wg_packet_send_staged_packets_shard(peer, i);
 }

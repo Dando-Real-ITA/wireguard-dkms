@@ -137,10 +137,10 @@ struct wg_peer *wg_peer_create(struct wg_device *wg,
 		wg_prev_queue_init(&shard->queue);
 		shard->queue.shared_count = &peer->tx_queue_count;
 		INIT_WORK(&shard->work, wg_packet_tx_worker);
+		skb_queue_head_init(&peer->staged_packet_queues[i]);
 	}
 	skb_queue_head_init(&peer->rx_shard0.queue);
 	kref_init(&peer->refcount);
-	skb_queue_head_init(&peer->staged_packet_queue);
 	wg_noise_reset_last_sent_handshake(&peer->last_sent_handshake);
 	set_bit(NAPI_STATE_NO_BUSY_POLL, &peer->rx_shard0.napi.state);
 	netif_napi_add(wg->dev, &peer->rx_shard0.napi, wg_packet_rx_poll);

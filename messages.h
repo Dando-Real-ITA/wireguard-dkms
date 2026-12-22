@@ -51,7 +51,7 @@ enum limits {
 	MAX_TIMER_HANDSHAKES = 90 / REKEY_TIMEOUT,
 	MAX_QUEUED_INCOMING_HANDSHAKES = 65536, /* TODO: replace this with DQL */
 	INCOMING_HANDSHAKES_UNDER_LOAD = 512,
-	MAX_STAGED_PACKETS = 1024,
+	MAX_STAGED_PACKETS = 1024, /* Per TX shard. */
 	/* Per peer and direction, in packets. */
 	MAX_QUEUED_PACKETS = 65536, /* TODO: replace this with DQL */
 	/* Keep local TX counter distance inside the modded replay window. */

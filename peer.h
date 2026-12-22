@@ -101,7 +101,7 @@ struct wg_peer {
 	spinlock_t rx_endpoint_lock;
 	u64 rx_endpoint_keypair_id;
 	u64 rx_endpoint_counter;
-	struct sk_buff_head staged_packet_queue;
+	struct sk_buff_head staged_packet_queues[WG_TX_MAX_SHARDS];
 	bool is_dead;
 	struct noise_keypairs keypairs;
 	struct wg_endpoint_state __rcu *endpoint_state;

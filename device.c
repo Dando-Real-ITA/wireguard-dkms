@@ -138,8 +138,11 @@ static netdev_tx_t wg_xmit(struct sk_buff *skb, struct net_device *dev)
 {
 	struct wg_device *wg = netdev_priv(dev);
 	struct sk_buff_head packets;
+	struct sk_buff *staged_heads[WG_TX_MAX_SHARDS] = { };
+	struct sk_buff *staged_tails[WG_TX_MAX_SHARDS] = { };
 	struct wg_peer *peer;
 	struct sk_buff *next;
+	unsigned int i;
 	sa_family_t family;
 	struct endpoint endpoint;
 	u32 mtu;
@@ -208,19 +211,23 @@ static netdev_tx_t wg_xmit(struct sk_buff *skb, struct net_device *dev)
 		__skb_queue_tail(&packets, skb);
 	}
 
-	spin_lock_bh(&peer->staged_packet_queue.lock);
-	/* If the queue is getting too big, we start removing the oldest packets
-	 * until it's small again. We do this before adding the new packet, so
-	 * we don't remove GSO segments that are in excess.
-	 */
-	while (skb_queue_len(&peer->staged_packet_queue) > MAX_STAGED_PACKETS) {
-		dev_kfree_skb(__skb_dequeue(&peer->staged_packet_queue));
-		DEV_STATS_INC(dev, tx_dropped);
-	}
-	skb_queue_splice_tail(&packets, &peer->staged_packet_queue);
-	spin_unlock_bh(&peer->staged_packet_queue.lock);
+	while ((skb = __skb_dequeue(&packets)) != NULL) {
+		unsigned int shard_index = skb->len ?
+			skb_get_hash(skb) & (peer->tx_shard_count - 1) : 0;
 
-	wg_packet_send_staged_packets(peer);
+		skb_mark_not_on_list(skb);
+		skb->next = NULL;
+		if (staged_tails[shard_index])
+			staged_tails[shard_index]->next = skb;
+		else
+			staged_heads[shard_index] = skb;
+		staged_tails[shard_index] = skb;
+	}
+
+	for (i = 0; i < peer->tx_shard_count; ++i) {
+		if (staged_heads[i])
+			wg_packet_stage_packets(peer, i, staged_heads[i]);
+	}
 
 	wg_peer_put(peer);
 	return NETDEV_TX_OK;
