@@ -29,6 +29,8 @@ struct wg_rx_shard {
 	struct wg_peer *peer;
 	struct sk_buff_head queue;
 	struct napi_struct napi;
+	struct u64_stats_sync rx_bytes_syncp;
+	u64_stats_t rx_bytes;
 };
 
 struct wg_tx_shard {
@@ -106,7 +108,7 @@ struct wg_peer {
 	struct work_struct transmit_handshake_work, clear_peer_work;
 	struct cookie latest_cookie;
 	struct hlist_node pubkey_hash;
-	u64 rx_bytes;
+	atomic64_t control_rx_bytes;
 	atomic64_t control_tx_bytes;
 	struct timer_list timer_retransmit_handshake, timer_send_keepalive;
 	struct timer_list timer_new_handshake, timer_zero_key_material;

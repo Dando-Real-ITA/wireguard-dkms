@@ -18,11 +18,20 @@
 #include <linux/version.h>
 #include <net/ip_tunnels.h>
 
-/* Must be called with bh disabled. */
-static void update_rx_stats(struct wg_peer *peer, size_t len)
+/* Must be called with bh disabled from the handshake worker or RX NAPI. */
+static void update_rx_control_stats(struct wg_peer *peer, size_t len)
 {
 	dev_sw_netstats_rx_add(peer->device->dev, len);
-	peer->rx_bytes += len;
+	atomic64_add(len, &peer->control_rx_bytes);
+}
+
+static void update_rx_data_stats(struct wg_peer *peer,
+				 struct wg_rx_shard *shard, size_t len)
+{
+	dev_sw_netstats_rx_add(peer->device->dev, len);
+	u64_stats_update_begin(&shard->rx_bytes_syncp);
+	u64_stats_add(&shard->rx_bytes, len);
+	u64_stats_update_end(&shard->rx_bytes_syncp);
 }
 
 #define SKB_TYPE_LE32(skb) (((struct message_header *)(skb)->data)->type)
@@ -201,7 +210,7 @@ static void wg_receive_handshake_packet(struct wg_device *wg,
 	}
 
 	local_bh_disable();
-	update_rx_stats(peer, skb->len);
+	update_rx_control_stats(peer, skb->len);
 	local_bh_enable();
 
 	wg_timers_any_authenticated_packet_received(peer);
@@ -386,7 +395,7 @@ static void wg_packet_consume_data_done(struct wg_peer *peer,
 
 	/* A packet with length 0 is a keepalive packet */
 	if (unlikely(!skb->len)) {
-		update_rx_stats(peer, message_data_len(0));
+		update_rx_data_stats(peer, shard, message_data_len(0));
 		net_dbg_ratelimited("%s: Receiving keepalive packet from peer %llu (%pISpfsc)\n",
 				    dev->name, peer->internal_id,
 				    &peer->endpoint.addr);
@@ -440,7 +449,7 @@ static void wg_packet_consume_data_done(struct wg_peer *peer,
 		goto dishonest_packet_peer;
 
 	napi_gro_receive(&shard->napi, skb);
-	update_rx_stats(peer, message_data_len(len_before_trim));
+	update_rx_data_stats(peer, shard, message_data_len(len_before_trim));
 	return;
 
 dishonest_packet_peer:

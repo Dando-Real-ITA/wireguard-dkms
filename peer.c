@@ -48,6 +48,8 @@ static void peer_rx_shard_worker(struct work_struct *work)
 
 		shard->peer = peer;
 		skb_queue_head_init(&shard->queue);
+		u64_stats_init(&shard->rx_bytes_syncp);
+		u64_stats_set(&shard->rx_bytes, 0);
 		set_bit(NAPI_STATE_NO_BUSY_POLL, &shard->napi.state);
 		netif_napi_add(peer->device->dev, &shard->napi, wg_packet_rx_poll);
 		napi_enable(&shard->napi);
@@ -118,6 +120,8 @@ struct wg_peer *wg_peer_create(struct wg_device *wg,
 	peer->device = wg;
 	peer->rx_shard0.peer = peer;
 	peer->rx_shard_count = 1;
+	u64_stats_init(&peer->rx_shard0.rx_bytes_syncp);
+	u64_stats_set(&peer->rx_shard0.rx_bytes, 0);
 	atomic_set(&peer->rx_queue_count, 0);
 	atomic_set(&peer->rx_active, 0);
 	spin_lock_init(&peer->rx_queue_lock);
@@ -135,6 +139,7 @@ struct wg_peer *wg_peer_create(struct wg_device *wg,
 	spin_lock_init(&peer->tx_seq_lock);
 	peer->tx_seq_next = 0;
 	atomic64_set(&peer->control_tx_bytes, 0);
+	atomic64_set(&peer->control_rx_bytes, 0);
 	for (i = 0; i < peer->tx_shard_count; ++i) {
 		struct wg_tx_shard *shard = &peer->tx_shards[i];
 		unsigned int cpu_index = (peer->internal_id + i) % num_online_cpus();

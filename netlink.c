@@ -124,6 +124,27 @@ static u64 peer_tx_bytes(const struct wg_peer *peer)
 	return bytes;
 }
 
+static u64 peer_rx_bytes(const struct wg_peer *peer)
+{
+	u64 bytes = atomic64_read(&peer->control_rx_bytes);
+	unsigned int shard_count = smp_load_acquire(&peer->rx_shard_count);
+	unsigned int i;
+
+	for (i = 0; i < shard_count; ++i) {
+		const struct wg_rx_shard *shard = i ?
+			&peer->rx_shards_extra[i - 1] : &peer->rx_shard0;
+		unsigned int start;
+		u64 shard_bytes;
+
+		do {
+			start = u64_stats_fetch_begin(&shard->rx_bytes_syncp);
+			shard_bytes = u64_stats_read(&shard->rx_bytes);
+		} while (u64_stats_fetch_retry(&shard->rx_bytes_syncp, start));
+		bytes += shard_bytes;
+	}
+	return bytes;
+}
+
 static int
 get_peer(struct wg_peer *peer, struct sk_buff *skb, struct dump_ctx *ctx)
 {
@@ -164,7 +185,7 @@ get_peer(struct wg_peer *peer, struct sk_buff *skb, struct dump_ctx *ctx)
 				peer->persistent_keepalive_interval) ||
 		    nla_put_u64_64bit(skb, WGPEER_A_TX_BYTES, peer_tx_bytes(peer),
 				      WGPEER_A_UNSPEC) ||
-		    nla_put_u64_64bit(skb, WGPEER_A_RX_BYTES, peer->rx_bytes,
+		    nla_put_u64_64bit(skb, WGPEER_A_RX_BYTES, peer_rx_bytes(peer),
 				      WGPEER_A_UNSPEC) ||
 		    nla_put_u32(skb, WGPEER_A_PROTOCOL_VERSION, 1))
 			goto err;
