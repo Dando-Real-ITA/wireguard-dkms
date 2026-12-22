@@ -48,6 +48,7 @@ static void peer_rx_shard_worker(struct work_struct *work)
 
 		shard->peer = peer;
 		skb_queue_head_init(&shard->queue);
+		atomic_set(&shard->queue_count, 0);
 		u64_stats_init(&shard->rx_bytes_syncp);
 		u64_stats_set(&shard->rx_bytes, 0);
 		set_bit(NAPI_STATE_NO_BUSY_POLL, &shard->napi.state);
@@ -68,7 +69,7 @@ void wg_peer_rx_shards_maybe_enable(struct wg_peer *peer)
 	spin_lock_bh(&peer->rx_queue_lock);
 	if (peer->rx_shards_prepared && peer->rx_shard_count == 1 &&
 	    !atomic_read(&peer->rx_active) &&
-	    !atomic_read(&peer->rx_queue_count))
+	    !atomic_read(&peer->rx_shard0.queue_count))
 		smp_store_release(&peer->rx_shard_count,
 				  peer->rx_shard_target_count);
 	spin_unlock_bh(&peer->rx_queue_lock);
@@ -107,7 +108,7 @@ struct wg_peer *wg_peer_create(struct wg_device *wg,
 	peer->rx_shard_count = 1;
 	u64_stats_init(&peer->rx_shard0.rx_bytes_syncp);
 	u64_stats_set(&peer->rx_shard0.rx_bytes, 0);
-	atomic_set(&peer->rx_queue_count, 0);
+	atomic_set(&peer->rx_shard0.queue_count, 0);
 	atomic_set(&peer->rx_active, 0);
 	spin_lock_init(&peer->rx_queue_lock);
 	spin_lock_init(&peer->rx_endpoint_lock);

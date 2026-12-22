@@ -30,6 +30,7 @@ struct wg_rx_shard {
 	struct wg_peer *peer;
 	struct sk_buff_head queue;
 	struct napi_struct napi;
+	atomic_t queue_count;
 	struct u64_stats_sync rx_bytes_syncp;
 	u64_stats_t rx_bytes;
 };
@@ -88,7 +89,6 @@ struct wg_peer {
 	struct wg_rx_shard *rx_shards_extra;
 	unsigned int rx_shard_count;
 	unsigned int rx_shard_target_count;
-	atomic_t rx_queue_count;
 	spinlock_t rx_queue_lock;
 	struct work_struct rx_shard_work;
 	u32 rx_first_hash;

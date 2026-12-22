@@ -52,14 +52,14 @@ enum limits {
 	MAX_QUEUED_INCOMING_HANDSHAKES = 65536, /* TODO: replace this with DQL */
 	INCOMING_HANDSHAKES_UNDER_LOAD = 512,
 	MAX_STAGED_PACKETS = 1024, /* Per TX shard. */
-	/* Per peer and direction, in packets. */
-	MAX_QUEUED_PACKETS = 65536, /* TODO: replace this with DQL */
+	/* TX packets per peer, shared by all TX shards. */
+	MAX_QUEUED_PACKETS_TX_PER_PEER = 65536, /* TODO: replace this with DQL */
+	MAX_QUEUED_PACKETS_RX_PER_SHARD = 16384,
 	/* Keep local TX counter distance inside the modded replay window. */
 	MAX_INFLIGHT_PACKETS = 120000,
-	/* Device encrypt/decrypt capacity, shared by all peers and split into one
-	 * ring per CPU.
+	/* Device encrypt/decrypt capacity, independent of peer RX shard limits.
 	 */
-	MAX_QUEUED_PACKETS_DEVICE = 32 * MAX_QUEUED_PACKETS
+	MAX_QUEUED_PACKETS_DEVICE = 32 * MAX_QUEUED_PACKETS_TX_PER_PEER
 };
 
 enum message_type {

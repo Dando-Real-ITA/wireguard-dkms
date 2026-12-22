@@ -55,6 +55,17 @@ void wg_packet_handshake_send_worker(struct work_struct *work);
 void wg_packet_tx_worker(struct work_struct *work);
 void wg_packet_encrypt_worker(struct work_struct *work);
 
+static inline bool wg_rx_queue_reserve(atomic_t *queue_count)
+{
+	int count = atomic_read(queue_count);
+
+	do {
+		if (unlikely(count >= MAX_QUEUED_PACKETS_RX_PER_SHARD))
+			return false;
+	} while (!atomic_try_cmpxchg(queue_count, &count, count + 1));
+	return true;
+}
+
 enum packet_state {
 	PACKET_STATE_UNCRYPTED,
 	PACKET_STATE_CRYPTED,
@@ -285,7 +296,6 @@ static inline int wg_queue_enqueue_per_device_and_rx_peer(
 	struct noise_replay_counter *counter =
 		&PACKET_CB(skb)->keypair->receiving_counter;
 	unsigned int shard_count;
-	int queue_count;
 	u32 hash;
 	int target, cpu;
 
@@ -296,17 +306,12 @@ static inline int wg_queue_enqueue_per_device_and_rx_peer(
 	for (;;) {
 		shard_count = smp_load_acquire(&peer->rx_shard_count);
 		if (shard_count > 1) {
-			queue_count = atomic_read(&peer->rx_queue_count);
-			do {
-				if (unlikely(queue_count >= MAX_QUEUED_PACKETS))
-					return -ENOSPC;
-			} while (!atomic_try_cmpxchg(&peer->rx_queue_count,
-						     &queue_count,
-						     queue_count + 1));
 			shard_index = hash & (shard_count - 1);
 			shard = shard_index ?
 				&peer->rx_shards_extra[shard_index - 1] :
 				&peer->rx_shard0;
+			if (unlikely(!wg_rx_queue_reserve(&shard->queue_count)))
+				return -ENOSPC;
 			spin_lock_bh(&counter->lock);
 			if (PACKET_CB(skb)->nonce < counter->pending_floor)
 				counter->pending_floor = PACKET_CB(skb)->nonce;
@@ -323,14 +328,12 @@ static inline int wg_queue_enqueue_per_device_and_rx_peer(
 			spin_unlock_bh(&peer->rx_queue_lock);
 			continue;
 		}
-		if (unlikely(atomic_read(&peer->rx_queue_count) >=
-			     MAX_QUEUED_PACKETS)) {
+		shard = &peer->rx_shard0;
+		if (unlikely(!wg_rx_queue_reserve(&shard->queue_count))) {
 			spin_unlock_bh(&peer->rx_queue_lock);
 			return -ENOSPC;
 		}
-		atomic_inc(&peer->rx_queue_count);
 		shard_index = 0;
-		shard = &peer->rx_shard0;
 		spin_lock(&counter->lock);
 		if (PACKET_CB(skb)->nonce < counter->pending_floor)
 			counter->pending_floor = PACKET_CB(skb)->nonce;

@@ -87,15 +87,15 @@ static bool __init wg_prev_queue_shared_count_selftest(void)
 		return false;
 	wg_prev_queue_init(&queues[0]);
 	wg_prev_queue_init(&queues[1]);
-	atomic_set(&shared_count, MAX_QUEUED_PACKETS - 1);
+	atomic_set(&shared_count, MAX_QUEUED_PACKETS_TX_PER_PEER - 1);
 	queues[0].shared_count = &shared_count;
 	queues[1].shared_count = &shared_count;
 
 	if (!wg_prev_queue_enqueue(&queues[0], &skbs[0], 1) ||
 	    wg_prev_queue_enqueue(&queues[1], &skbs[1], 1) ||
-	    atomic_read(&shared_count) != MAX_QUEUED_PACKETS ||
+	    atomic_read(&shared_count) != MAX_QUEUED_PACKETS_TX_PER_PEER ||
 	    wg_prev_queue_dequeue(&queues[0]) != &skbs[0] ||
-	    atomic_read(&shared_count) != MAX_QUEUED_PACKETS - 1)
+	    atomic_read(&shared_count) != MAX_QUEUED_PACKETS_TX_PER_PEER - 1)
 		goto out;
 	success = true;
 out:
@@ -267,7 +267,7 @@ static long wg_ring_init_fn(void *ptr)
 	return ptr_ring_init(args->ring, args->size, GFP_KERNEL);
 }
 
-enum { WG_MIN_PER_CPU_RING = MAX_QUEUED_PACKETS / 8 };
+enum { WG_MIN_PER_CPU_RING = MAX_QUEUED_PACKETS_TX_PER_PEER / 8 };
 
 /* With per_cpu, len is the total capacity, split over one ring per CPU online
  * now; those CPUs are assumed to stay online. Each ring is allocated by a worker
@@ -352,8 +352,7 @@ static void __wg_prev_queue_enqueue(struct prev_queue *queue, struct sk_buff *sk
 	WRITE_ONCE(NEXT(xchg_release(&queue->head, skb)), skb);
 }
 
-/* An entry is one skb on RX and a list of skbs on TX; count packets, so the
- * limit bounds memory in both directions.
+/* A TX entry is a list of skbs; count packets rather than lists.
  */
 bool wg_prev_queue_enqueue(struct prev_queue *queue, struct sk_buff *skb, unsigned int packets)
 {
@@ -361,7 +360,7 @@ bool wg_prev_queue_enqueue(struct prev_queue *queue, struct sk_buff *skb, unsign
 	int count = atomic_read(count_ptr);
 
 	do {
-		if (packets > MAX_QUEUED_PACKETS - count)
+		if (packets > MAX_QUEUED_PACKETS_TX_PER_PEER - count)
 			return false;
 	} while (!atomic_try_cmpxchg(count_ptr, &count, count + packets));
 	PACKET_CB(skb)->queued = packets;

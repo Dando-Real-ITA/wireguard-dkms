@@ -677,7 +677,7 @@ retry:
 	spin_lock(&shard->queue.lock);
 	for (i = 0; i < batch_count; ++i) {
 		__skb_unlink(batch[i], &shard->queue);
-		atomic_dec(&peer->rx_queue_count);
+		atomic_dec(&shard->queue_count);
 		atomic_inc(&peer->rx_active);
 	}
 	spin_unlock(&shard->queue.lock);
@@ -695,6 +695,7 @@ bool __init wg_packet_rx_selftest(void)
 	struct sk_buff *head_expected, *same_flow_expected, *other_flow_expected;
 	struct sk_buff *batch[3];
 	bool counter_valid[ARRAY_SIZE(batch)];
+	atomic_t queue_counts[2];
 	unsigned int batch_count = 0, validated_count, i;
 	bool success = false;
 
@@ -704,10 +705,23 @@ bool __init wg_packet_rx_selftest(void)
 	    !wg_packet_rx_counter_distance_safe(U64_MAX, U64_MAX - 1))
 		goto err_distance;
 
+	atomic_set(&queue_counts[0], MAX_QUEUED_PACKETS_RX_PER_SHARD - 1);
+	atomic_set(&queue_counts[1], 0);
+	if (!wg_rx_queue_reserve(&queue_counts[0]) ||
+	    wg_rx_queue_reserve(&queue_counts[0]) ||
+	    atomic_read(&queue_counts[0]) != MAX_QUEUED_PACKETS_RX_PER_SHARD ||
+	    !wg_rx_queue_reserve(&queue_counts[1]) ||
+	    atomic_read(&queue_counts[1]) != 1)
+		goto err_queue_cap;
+	atomic_dec(&queue_counts[0]);
+	if (!wg_rx_queue_reserve(&queue_counts[0]))
+		goto err_queue_cap;
+
 	peer = kzalloc(sizeof(*peer), GFP_KERNEL);
 	if (peer) {
 		spin_lock_init(&peer->rx_queue_lock);
 		skb_queue_head_init(&peer->rx_shard0.queue);
+		atomic_set(&peer->rx_shard0.queue_count, 0);
 	}
 	keypair = kvzalloc(sizeof(*keypair), GFP_KERNEL);
 	head = alloc_skb(0, GFP_KERNEL);
@@ -718,7 +732,6 @@ bool __init wg_packet_rx_selftest(void)
 
 	peer->rx_shard_count = 1;
 	peer->rx_shard0.peer = peer;
-	atomic_set(&peer->rx_queue_count, 0);
 	atomic_set(&peer->rx_active, 0);
 	spin_lock_init(&keypair->receiving_counter.lock);
 	keypair->receiving_counter.pending_floor = 0;
@@ -754,7 +767,7 @@ bool __init wg_packet_rx_selftest(void)
 	RX_TEST_PACKET(same_flow, 1, 0x11, PACKET_STATE_CRYPTED);
 	RX_TEST_PACKET(other_flow, 2, 0x22, PACKET_STATE_CRYPTED);
 #undef RX_TEST_PACKET
-	atomic_set(&peer->rx_queue_count, 3);
+	atomic_set(&peer->rx_shard0.queue_count, 3);
 	head_expected = head;
 	same_flow_expected = same_flow;
 	other_flow_expected = other_flow;
@@ -764,7 +777,8 @@ bool __init wg_packet_rx_selftest(void)
 		peer, &peer->rx_shard0, batch, counter_valid,
 		ARRAY_SIZE(batch));
 	if (batch_count != 1 || batch[0] != other_flow_expected ||
-	    !counter_valid[0])
+	    !counter_valid[0] ||
+	    atomic_read(&peer->rx_shard0.queue_count) != 2)
 		goto out;
 	atomic_dec(&peer->rx_active);
 	dev_kfree_skb(batch[0]);
@@ -779,7 +793,8 @@ bool __init wg_packet_rx_selftest(void)
 		ARRAY_SIZE(batch));
 	if (batch_count != 2 || batch[0] != head_expected ||
 	    batch[1] != same_flow_expected || !counter_valid[0] ||
-	    !counter_valid[1])
+	    !counter_valid[1] ||
+	    atomic_read(&peer->rx_shard0.queue_count))
 		goto out;
 	for (i = 0; i < batch_count; ++i) {
 		atomic_dec(&peer->rx_active);
@@ -791,6 +806,9 @@ bool __init wg_packet_rx_selftest(void)
 
 err_distance:
 	pr_err("RX shard self-test counter-distance boundary: FAIL\n");
+	return false;
+err_queue_cap:
+	pr_err("RX shard self-test per-shard queue cap: FAIL\n");
 	return false;
 out:
 	for (i = 0; i < batch_count; ++i)
