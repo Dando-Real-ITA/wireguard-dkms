@@ -26,9 +26,10 @@ static u64 wg_peer_tx_seq_oldest(struct wg_peer *peer)
 
 	for (i = 0; i < peer->tx_shard_count; ++i) {
 		struct wg_tx_shard *shard = &peer->tx_shards[i];
+		u64 shard_oldest = atomic64_read(&shard->tx_seq_oldest);
 
-		if (shard->tx_seq_pending && shard->tx_seq_oldest < oldest)
-			oldest = shard->tx_seq_oldest;
+		if (shard_oldest < oldest)
+			oldest = shard_oldest;
 	}
 	return oldest;
 }
@@ -63,17 +64,64 @@ static void wg_packet_tx_sequence_complete(struct wg_tx_shard *shard)
 	struct wg_peer *peer = shard->peer;
 	struct sk_buff *next;
 
+	next = wg_prev_queue_peek(&shard->queue);
+	if (next) {
+		atomic64_set(&shard->tx_seq_oldest, PACKET_CB(next)->tx_seq);
+		return;
+	}
+
 	spin_lock_bh(&peer->tx_seq_lock);
 	next = wg_prev_queue_peek(&shard->queue);
-	if (next)
-		shard->tx_seq_oldest = PACKET_CB(next)->tx_seq;
-	else
-		shard->tx_seq_pending = false;
+	atomic64_set(&shard->tx_seq_oldest,
+		     next ? PACKET_CB(next)->tx_seq : U64_MAX);
 	spin_unlock_bh(&peer->tx_seq_lock);
 }
 
 #ifdef DEBUG
 static bool __init wg_packet_staged_queue_selftest(void);
+
+static bool __init wg_packet_tx_sequence_completion_selftest(void)
+{
+	struct wg_peer *peer = kzalloc(sizeof(*peer), GFP_KERNEL);
+	struct wg_tx_shard *shard = kzalloc(sizeof(*shard), GFP_KERNEL);
+	struct sk_buff *skb = NULL;
+	bool success = false;
+
+	if (!peer || !shard)
+		goto done;
+	shard->peer = peer;
+	spin_lock_init(&peer->tx_seq_lock);
+	wg_prev_queue_init(&shard->queue);
+	atomic64_set(&shard->tx_seq_oldest, U64_MAX);
+	skb = alloc_skb(0, GFP_KERNEL);
+	if (!skb)
+		goto done;
+
+	PACKET_CB(skb)->tx_seq = 42;
+	if (!wg_prev_queue_enqueue(&shard->queue, skb, 1))
+		goto out;
+	wg_packet_tx_sequence_complete(shard);
+	if (atomic64_read(&shard->tx_seq_oldest) != 42)
+		goto out_drop;
+
+	wg_prev_queue_drop_peeked(&shard->queue);
+	kfree_skb(skb);
+	skb = NULL;
+	wg_packet_tx_sequence_complete(shard);
+	success = atomic64_read(&shard->tx_seq_oldest) == U64_MAX;
+	goto done;
+
+out_drop:
+	wg_prev_queue_drop_peeked(&shard->queue);
+out:
+	kfree_skb(skb);
+done:
+	kfree(shard);
+	kfree(peer);
+	if (!success)
+		pr_err("TX sequence completion self-test: FAIL\n");
+	return success;
+}
 
 static bool __init wg_packet_tx_nonce_selftest(void)
 {
@@ -104,19 +152,18 @@ bool __init wg_packet_tx_sequence_selftest(void)
 	peer->tx_shards = shards;
 	peer->tx_shard_count = ARRAY_SIZE(shards);
 	peer->tx_seq_next = MAX_INFLIGHT_PACKETS - 1;
-	shards[0].tx_seq_pending = true;
-	shards[0].tx_seq_oldest = 0;
-	shards[1].tx_seq_pending = true;
-	shards[1].tx_seq_oldest = 100;
+	atomic64_set(&shards[0].tx_seq_oldest, 0);
+	atomic64_set(&shards[1].tx_seq_oldest, 100);
 	if (!wg_peer_tx_seq_can_assign(peer, 1) ||
 	    wg_peer_tx_seq_can_assign(peer, 2))
 		goto fail;
 
-	shards[0].tx_seq_pending = false;
+	atomic64_set(&shards[0].tx_seq_oldest, U64_MAX);
 	if (!wg_peer_tx_seq_can_assign(peer, 2))
 		goto fail;
 	kfree(peer);
-	return wg_packet_tx_nonce_selftest() &&
+	return wg_packet_tx_sequence_completion_selftest() &&
+	       wg_packet_tx_nonce_selftest() &&
 	       wg_packet_staged_queue_selftest();
 fail:
 	kfree(peer);
@@ -701,10 +748,8 @@ static void wg_packet_send_staged_packets_shard(struct wg_peer *peer,
 		if (wg_packet_create_data(peer, shard_heads[i])) {
 			struct wg_tx_shard *shard = &peer->tx_shards[i];
 
-			if (!shard->tx_seq_pending) {
-				shard->tx_seq_oldest = shard_first_seq;
-				shard->tx_seq_pending = true;
-			}
+			atomic64_cmpxchg(&shard->tx_seq_oldest, U64_MAX,
+					 shard_first_seq);
 		}
 	}
 	spin_unlock_bh(&peer->tx_seq_lock);

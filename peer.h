@@ -40,9 +40,8 @@ struct wg_tx_shard {
 	struct prev_queue queue;
 	struct work_struct work;
 	unsigned int cpu;
-	/* Oldest local TX sequence still queued or being sent on this shard. */
-	u64 tx_seq_oldest;
-	bool tx_seq_pending;
+	/* U64_MAX when idle; otherwise oldest sequence queued or being sent. */
+	atomic64_t tx_seq_oldest;
 	struct u64_stats_sync tx_bytes_syncp;
 	u64_stats_t tx_bytes;
 };

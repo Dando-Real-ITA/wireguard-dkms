@@ -137,6 +137,7 @@ struct wg_peer *wg_peer_create(struct wg_device *wg,
 		u64_stats_set(&shard->tx_bytes, 0);
 		wg_prev_queue_init(&shard->queue);
 		shard->queue.shared_count = &peer->tx_queue_count;
+		atomic64_set(&shard->tx_seq_oldest, U64_MAX);
 		INIT_WORK(&shard->work, wg_packet_tx_worker);
 		skb_queue_head_init(&peer->staged_packet_queues[i]);
 	}
