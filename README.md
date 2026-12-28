@@ -22,9 +22,12 @@ Then register and build the module from this source tree:
 
 ```sh
 sudo dkms add .
-sudo dkms build wireguard/1.0.0
-sudo dkms install wireguard/1.0.0
+sudo dkms build wireguard/<version>
+sudo dkms install wireguard/<version>
 ```
+
+`<version>` is the version printed by `sudo dkms add .` (and `dkms status`). It comes from [version.h](version.h); in a git checkout, `git describe` is appended,
+for example `1.2.2.git.v1.2.1.15.gabcdef0`.
 
 Or do it in one step:
 
@@ -154,6 +157,45 @@ keypair are dropped and counted in `rx_dropped`.
 Ready packets using the same keypair are replay-checked in bounded groups, so
 normal batches amortize replay-counter lock acquisition across packets while
 retaining individual accept/reject decisions.
+
+Each active RX shard queues at most 16,384 decrypted-or-pending packets; a full shard drops (counted in `rx_dropped`) while other shards keep accepting.
+The replay bitmap stays a single window per keypair: the outer UDP port that selects a shard is not authenticated, so per-shard windows would allow replays.
+
+## Flow-sharded TX
+
+Stock WireGuard sends each peer's packets through one serial worker. This module splits a peer's transmit path into TX shards, so different inner flows are
+encrypted and sent in parallel while each flow keeps its order.
+
+- The shard count is the largest power of two not above min(16, online CPUs) at peer creation. The inner flow hash selects the shard.
+- Each shard stages up to 1,024 packets while no session key is available; the oldest are dropped first.
+- Nonces are reserved in one contiguous range per staged batch. A peer keeps at most 120,000 packets between its oldest unsent and newest assigned nonce,
+  so shards running at different speeds cannot push a receiver running this module outside its replay window.
+
+## Queue Limits and Memory
+
+| Queue | Limit | Notes |
+|-------|-------|-------|
+| TX staging | 1,024 packets per TX shard | Oldest dropped first |
+| TX crypto/send | 65,536 packets per peer, shared by its TX shards | Counted per packet; released when the shard dequeues |
+| TX in-flight nonces | 120,000 per peer | Keeps nonce spread within the receiver's replay window |
+| RX per shard | 16,384 packets per active shard | Up to 262,144 per peer at 16 shards (roughly 590 MiB of skbs in the worst case) |
+| Device crypto rings | 2,097,152 slots per direction, split across online CPUs | About 16 MiB of pointers per direction per interface on 64-bit, allocated at creation |
+
+Queue limits count packets, not bytes; skb memory is allocated only as packets are queued.
+
+## Module Parameters
+
+`src_ports` (default 64) is the only module parameter; see the source-port section above. Shard counts follow the online CPU count and are not configurable.
+
+## Interoperability With Stock Peers
+
+The wire format, handshake, and netlink API are unchanged, and the stock `wg` tool configures this module. Stock peers interoperate with these notes:
+
+- A stock peer sends from one UDP port, so its traffic uses a single RX shard here; transmit sharding toward it still applies.
+- Data from this module's extra source ports would make a stock peer follow the last port it heard from and reorder flows. The fallback described in the
+  source-port section detects such peers and sends all their data from the listen port.
+- Limits are sized for receivers running this module (131,008-packet replay window). A stock receiver's 8,128-packet window can drop packets under heavy
+  multi-flow reordering, which TCP recovers from by retransmitting.
 
 ## Timer Coalescing
 
