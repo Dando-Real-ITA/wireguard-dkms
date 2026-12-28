@@ -15,15 +15,41 @@
 #include <linux/mutex.h>
 #include <linux/kref.h>
 
+enum {
+	WG_RX_MAX_SHARDS = 16
+};
+
 struct noise_replay_counter {
 	u64 counter;
-	u64 pending_floor;
-	/* Minimum nonce enqueued while any floor rescan is in progress. */
-	u64 scan_floor;
-	unsigned int scanners;
 	spinlock_t lock;
+	/* Lowest nonce possibly queued in each RX shard. Written only under that
+	 * shard's queue lock and read locklessly; atomic64_t avoids torn reads on
+	 * 32-bit and is a plain load/store on 64-bit.
+	 */
+	atomic64_t shard_floors[WG_RX_MAX_SHARDS];
 	unsigned long backtrack[COUNTER_BITS_TOTAL / BITS_PER_LONG];
 };
+
+static inline u64 noise_replay_floor_read(struct noise_replay_counter *counter,
+					  unsigned int shard)
+{
+	return (u64)atomic64_read(&counter->shard_floors[shard]);
+}
+
+static inline void noise_replay_floor_set(struct noise_replay_counter *counter,
+					  unsigned int shard, u64 nonce)
+{
+	atomic64_set(&counter->shard_floors[shard], (s64)nonce);
+}
+
+static inline void noise_replay_counter_init(struct noise_replay_counter *counter)
+{
+	unsigned int i;
+
+	spin_lock_init(&counter->lock);
+	for (i = 0; i < WG_RX_MAX_SHARDS; ++i)
+		noise_replay_floor_set(counter, i, U64_MAX);
+}
 
 struct noise_symmetric_key {
 	u8 key[NOISE_SYMMETRIC_KEY_LEN];

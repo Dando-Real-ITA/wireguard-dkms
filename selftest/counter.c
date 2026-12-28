@@ -18,7 +18,7 @@ bool __init wg_packet_counter_selftest(void)
 
 #define T_INIT do {                                    \
 		memset(counter, 0, sizeof(*counter));  \
-		spin_lock_init(&counter->lock);        \
+		noise_replay_counter_init(counter);     \
 	} while (0)
 #define T_LIM (COUNTER_WINDOW_SIZE + 1)
 #define T(n, v) do {                                                  \

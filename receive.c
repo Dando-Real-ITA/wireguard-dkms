@@ -487,6 +487,7 @@ packet_processed:
 static u64 wg_packet_rx_pending_floor(struct wg_peer *peer,
 				      struct noise_keypair *keypair)
 {
+	struct noise_replay_counter *counter = &keypair->receiving_counter;
 	u64 floor = U64_MAX;
 	unsigned int i;
 	unsigned int shard_count = smp_load_acquire(&peer->rx_shard_count);
@@ -495,16 +496,36 @@ static u64 wg_packet_rx_pending_floor(struct wg_peer *peer,
 		struct wg_rx_shard *shard = i ?
 			&peer->rx_shards_extra[i - 1] : &peer->rx_shard0;
 		struct sk_buff *skb;
+		u64 shard_floor = U64_MAX;
 
+		/* Enqueue lowers the floor under this same lock. */
 		spin_lock(&shard->queue.lock);
 		skb_queue_walk(&shard->queue, skb) {
 			if (PACKET_CB(skb)->keypair == keypair &&
 			    atomic_read_acquire(&PACKET_CB(skb)->state) !=
 				    PACKET_STATE_DEAD)
-				floor = min(floor, PACKET_CB(skb)->nonce);
+				shard_floor = min(shard_floor,
+						  PACKET_CB(skb)->nonce);
 		}
+		noise_replay_floor_set(counter, i, shard_floor);
 		spin_unlock(&shard->queue.lock);
+		floor = min(floor, shard_floor);
 	}
+	return floor;
+}
+
+/* Lockless: a concurrent enqueue missed here is ordered after this batch, the
+ * same as a packet arriving late, so stock replay-window semantics still hold.
+ * A stale-low floor only causes an extra rescan.
+ */
+static u64 wg_packet_rx_pending_floor_cached(
+	struct noise_replay_counter *counter)
+{
+	u64 floor = U64_MAX;
+	unsigned int i;
+
+	for (i = 0; i < WG_RX_MAX_SHARDS; ++i)
+		floor = min(floor, noise_replay_floor_read(counter, i));
 	return floor;
 }
 
@@ -543,28 +564,17 @@ static unsigned int wg_packet_rx_counter_validate_batch(
 		u64 floor;
 
 		spin_lock(&counter->lock);
+		floor = wg_packet_rx_pending_floor_cached(counter);
 		if (!wg_packet_rx_counter_distance_safe(
-			    counter->pending_floor, PACKET_CB(batch[i])->nonce)) {
-			/* The cached floor only ever decreases on enqueue, so
-			 * rescan the queues. Enqueues racing with the walk are
-			 * folded in through scan_floor.
-			 */
-			if (!counter->scanners++)
-				counter->scan_floor = U64_MAX;
+			    floor, PACKET_CB(batch[i])->nonce)) {
+			/* The queue walk can be long; recheck floors after it. */
 			spin_unlock(&counter->lock);
-
-			floor = wg_packet_rx_pending_floor(peer, keypair);
-
+			wg_packet_rx_pending_floor(peer, keypair);
 			spin_lock(&counter->lock);
-			floor = min(floor, counter->scan_floor);
-			--counter->scanners;
-			if (floor > counter->pending_floor)
-				counter->pending_floor = floor;
+			floor = wg_packet_rx_pending_floor_cached(counter);
 			if (!wg_packet_rx_counter_distance_safe(
-				    counter->pending_floor,
-				    PACKET_CB(batch[i])->nonce)) {
-				if (counter->pending_floor ==
-				    wg_packet_rx_counter_batch_floor(batch, i)) {
+				    floor, PACKET_CB(batch[i])->nonce)) {
+				if (floor == wg_packet_rx_counter_batch_floor(batch, i)) {
 					spin_unlock(&counter->lock);
 					return i;
 				}
@@ -580,7 +590,7 @@ static unsigned int wg_packet_rx_counter_validate_batch(
 			++i;
 		} while (i < count &&
 			 wg_packet_rx_counter_distance_safe(
-				 counter->pending_floor,
+				 floor,
 				 PACKET_CB(batch[i])->nonce));
 		spin_unlock(&counter->lock);
 	}
@@ -733,8 +743,14 @@ bool __init wg_packet_rx_selftest(void)
 	peer->rx_shard_count = 1;
 	peer->rx_shard0.peer = peer;
 	atomic_set(&peer->rx_active, 0);
-	spin_lock_init(&keypair->receiving_counter.lock);
-	keypair->receiving_counter.pending_floor = 0;
+	noise_replay_counter_init(&keypair->receiving_counter);
+	noise_replay_floor_set(&keypair->receiving_counter, 0, 100);
+	noise_replay_floor_set(&keypair->receiving_counter, 1, 50);
+	if (wg_packet_rx_pending_floor_cached(
+		    &keypair->receiving_counter) != 50)
+		goto err_floor;
+	noise_replay_floor_set(&keypair->receiving_counter, 0, 0);
+	noise_replay_floor_set(&keypair->receiving_counter, 1, U64_MAX);
 
 	batch[0] = head;
 	batch[1] = same_flow;
@@ -754,7 +770,7 @@ bool __init wg_packet_rx_selftest(void)
 	memset(keypair->receiving_counter.backtrack, 0,
 	       sizeof(keypair->receiving_counter.backtrack));
 	keypair->receiving_counter.counter = 0;
-	keypair->receiving_counter.pending_floor = 0;
+	noise_replay_floor_set(&keypair->receiving_counter, 0, 0);
 
 #define RX_TEST_PACKET(_skb, _nonce, _hash, _state) do { \
 	PACKET_CB(_skb)->keypair = keypair; \
@@ -801,6 +817,10 @@ bool __init wg_packet_rx_selftest(void)
 		dev_kfree_skb(batch[i]);
 	}
 	batch_count = 0;
+	if (wg_packet_rx_pending_floor(peer, keypair) != U64_MAX ||
+	    wg_packet_rx_pending_floor_cached(
+		    &keypair->receiving_counter) != U64_MAX)
+		goto out;
 	success = true;
 	goto out;
 
@@ -810,6 +830,9 @@ err_distance:
 err_queue_cap:
 	pr_err("RX shard self-test per-shard queue cap: FAIL\n");
 	return false;
+err_floor:
+	pr_err("RX shard self-test per-shard replay floor: FAIL\n");
+	goto out;
 out:
 	for (i = 0; i < batch_count; ++i)
 		dev_kfree_skb(batch[i]);

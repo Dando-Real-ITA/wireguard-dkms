@@ -22,8 +22,7 @@ struct wg_device;
 struct wg_peer;
 
 enum {
-	WG_TX_MAX_SHARDS = 16,
-	WG_RX_MAX_SHARDS = 16
+	WG_TX_MAX_SHARDS = 16
 };
 
 struct wg_rx_shard {
