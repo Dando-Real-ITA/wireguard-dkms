@@ -490,35 +490,39 @@ void wg_packet_encrypt_worker(struct work_struct *work)
 	}
 }
 
+/* Called under peer->tx_seq_lock and rcu_read_lock_bh(). On success, the
+ * caller must pass first to wg_packet_create_data_crypt() in the same RCU-BH
+ * section once it has dropped the lock.
+ */
 static bool wg_packet_create_data(struct wg_peer *peer, struct sk_buff *first)
 {
 	struct wg_device *wg = peer->device;
 	struct wg_tx_shard *shard = &peer->tx_shards[PACKET_CB(first)->tx_shard];
 	struct sk_buff *skb, *next;
 	unsigned int packets = 0;
-	int ret = -EINVAL;
 
 	skb_list_walk_safe(first, skb, next)
 		++packets;
 
-	rcu_read_lock_bh();
-	if (unlikely(READ_ONCE(peer->is_dead)))
-		goto err;
-
-	ret = wg_queue_enqueue_per_device_and_tx_shard(&wg->encrypt_queue, shard, first,
-						       packets, wg->packet_crypt_wq);
-	if (unlikely(ret == -EPIPE))
-		wg_queue_enqueue_per_peer_tx(first, PACKET_STATE_DEAD);
-err:
-	rcu_read_unlock_bh();
-	if (likely(!ret || ret == -EPIPE))
-		return true;
-	if (ret == -ENOSPC)
+	if (likely(!READ_ONCE(peer->is_dead))) {
+		if (likely(wg_queue_enqueue_tx_shard(shard, first, packets)))
+			return true;
 		DEV_STATS_ADD(wg->dev, tx_dropped, packets);
+	}
 	wg_noise_keypair_put(PACKET_CB(first)->keypair, false);
 	wg_peer_put(peer);
 	kfree_skb_list(first);
 	return false;
+}
+
+static void wg_packet_create_data_crypt(struct wg_peer *peer, struct sk_buff *first)
+{
+	struct wg_device *wg = peer->device;
+
+	if (unlikely(wg_queue_enqueue_per_device_tx(&wg->encrypt_queue,
+						    &peer->tx_shards[PACKET_CB(first)->tx_shard],
+						    first, wg->packet_crypt_wq)))
+		wg_queue_enqueue_per_peer_tx(first, PACKET_STATE_DEAD);
 }
 
 void wg_packet_purge_staged_packets(struct wg_peer *peer)
@@ -688,13 +692,19 @@ static void wg_packet_send_staged_packets_shard(struct wg_peer *peer,
 	}
 
 	packet_count = skb_queue_len(&packets);
+	/* Covers both TX enqueue steps, so peer removal (is_dead, then
+	 * synchronize_net()) cannot flush the crypt workers between them.
+	 */
+	rcu_read_lock_bh();
 	spin_lock_bh(&peer->tx_seq_lock);
 	if (unlikely(!READ_ONCE(keypair->sending.is_valid))) {
 		spin_unlock_bh(&peer->tx_seq_lock);
+		rcu_read_unlock_bh();
 		goto out_nokey;
 	}
 	if (unlikely(!wg_peer_tx_seq_can_assign(peer, packet_count))) {
 		spin_unlock_bh(&peer->tx_seq_lock);
+		rcu_read_unlock_bh();
 		DEV_STATS_ADD(peer->device->dev, tx_dropped, packet_count);
 		__skb_queue_purge(&packets);
 		wg_noise_keypair_put(keypair, false);
@@ -705,6 +715,7 @@ static void wg_packet_send_staged_packets_shard(struct wg_peer *peer,
 				      &nonce)) {
 		WRITE_ONCE(keypair->sending.is_valid, false);
 		spin_unlock_bh(&peer->tx_seq_lock);
+		rcu_read_unlock_bh();
 		goto out_nokey;
 	}
 
@@ -734,12 +745,11 @@ static void wg_packet_send_staged_packets_shard(struct wg_peer *peer,
 		if (!shard_heads[i])
 			continue;
 		shard_first_seq = PACKET_CB(shard_heads[i])->tx_seq;
-		rcu_read_lock_bh();
 		shard_keypair = wg_noise_keypair_get(keypair);
-		rcu_read_unlock_bh();
 		if (unlikely(!shard_keypair)) {
 			DEV_STATS_ADD(peer->device->dev, tx_dropped, shard_packets[i]);
 			kfree_skb_list(shard_heads[i]);
+			shard_heads[i] = NULL;
 			continue;
 		}
 		PACKET_CB(shard_heads[i])->keypair = shard_keypair;
@@ -749,9 +759,16 @@ static void wg_packet_send_staged_packets_shard(struct wg_peer *peer,
 
 			atomic64_cmpxchg(&shard->tx_seq_oldest, U64_MAX,
 					 shard_first_seq);
+		} else {
+			shard_heads[i] = NULL;
 		}
 	}
 	spin_unlock_bh(&peer->tx_seq_lock);
+	for (i = 0; i < peer->tx_shard_count; ++i) {
+		if (shard_heads[i])
+			wg_packet_create_data_crypt(peer, shard_heads[i]);
+	}
+	rcu_read_unlock_bh();
 	wg_noise_keypair_put(keypair, false);
 	return;
 

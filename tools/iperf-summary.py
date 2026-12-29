@@ -3,8 +3,10 @@
 import json, sys
 
 label = sys.argv[1]
+raw = sys.stdin.read()
 try:
-    d = json.load(sys.stdin)
+    # iperf3 may print warnings (e.g. UDP block size > TCP MSS) before the JSON.
+    d = json.loads(raw[raw.index("{"):])
 except ValueError:
     print(f"{label:<34} invalid json"); sys.exit()
 if "error" in d:

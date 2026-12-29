@@ -147,12 +147,14 @@ enum {
 };
 
 /* Picks the CPU, and so the per-CPU ring, for the next crypt job.
- * Both directions prefer the calling CPU: it is awake and the skb is cache-hot
- * there, so no other CPU needs waking. RX calls from softirq, TX from the
- * sender's xmit path. The caller takes jobs while its ring is empty, then up
- * to batch_max more until the ring is seen empty again (per-CPU count, so the
- * calling CPUs of different peers or flows do not interfere). Beyond that,
- * jobs spread as below but skip the calling CPU.
+ * With prefer_self (RX, from softirq), the calling CPU comes first: it is
+ * awake and the skb is cache-hot there, so no other CPU needs waking. It takes
+ * jobs while its ring is empty, then up to batch_max more until the ring is
+ * seen empty again (per-CPU count, so RX CPUs of different peers do not
+ * interfere). Beyond that, jobs spread as below but skip the calling CPU.
+ * TX does not prefer self: the caller is often the sending application's
+ * thread, and a crypt worker on its CPU only runs when that thread yields,
+ * which halved single-flow UDP throughput.
  * Spreading follows a cursor (*last_cpu, *batch): one per device for RX, one
  * per TX shard, starting at the shard's CPU, so the shards of a peer spill to
  * different CPUs. While the cursor CPU's ring is empty its worker keeps up, so
@@ -164,27 +166,31 @@ enum {
  * CPU costs an IPI, and paying that per packet saturates the CPU of the single
  * RSS queue a peer's outer flow lands on; later queue_work_on() calls find the
  * work pending or running.
- * Callers have BH disabled. RX races on the device cursor are harmless: at
- * worst a job lands on another CPU than intended. TX cursors are serialized by
- * peer->tx_seq_lock.
+ * Callers have BH disabled. Races on a cursor are harmless: at worst a job
+ * lands on another CPU than intended.
  */
 static inline int wg_crypt_queue_next_cpu(struct crypt_queue *queue, int *last_cpu,
-					  unsigned int *batch, unsigned int batch_max)
+					  unsigned int *batch, unsigned int batch_max,
+					  bool prefer_self)
 {
-	struct multicore_worker *w = this_cpu_ptr(queue->worker);
-	int self = smp_processor_id();
+	int self = -1;
 	int cpu;
 	unsigned int n;
 
-	/* Lock-free hint; rings are never resized. */
-	if (__ptr_ring_empty(&queue->rings[self])) {
-		if (w->self_batch)
-			w->self_batch = 0;
-		return self;
-	}
-	if (w->self_batch < batch_max) {
-		++w->self_batch;
-		return self;
+	if (prefer_self) {
+		struct multicore_worker *w = this_cpu_ptr(queue->worker);
+
+		self = smp_processor_id();
+		/* Lock-free hint; rings are never resized. */
+		if (__ptr_ring_empty(&queue->rings[self])) {
+			if (w->self_batch)
+				w->self_batch = 0;
+			return self;
+		}
+		if (w->self_batch < batch_max) {
+			++w->self_batch;
+			return self;
+		}
 	}
 
 	cpu = READ_ONCE(*last_cpu);
@@ -203,7 +209,7 @@ static inline int wg_crypt_queue_next_cpu(struct crypt_queue *queue, int *last_c
 	}
 	WRITE_ONCE(*batch, 0);
 	cpu = wg_cpumask_next_online(last_cpu);
-	if (cpu == self && num_online_cpus() > 1)
+	if (prefer_self && cpu == self && num_online_cpus() > 1)
 		cpu = wg_cpumask_next_online(last_cpu);
 	return cpu;
 }
@@ -260,30 +266,37 @@ static inline struct ptr_ring *wg_crypt_queue_worker_ring(struct work_struct *wo
 	return &((struct crypt_queue *)worker->ptr)->rings[worker->cpu];
 }
 
-static inline int wg_queue_enqueue_per_device_and_tx_shard(
-	struct crypt_queue *device_queue, struct wg_tx_shard *shard,
-	struct sk_buff *skb, unsigned int packets, struct workqueue_struct *wq)
+/* TX step 1, under peer->tx_seq_lock so each shard's FIFO follows tx_seq:
+ * queue the job for the in-order shard worker, which waits for the state to
+ * change to CRYPTED or DEAD before sending.
+ */
+static inline bool wg_queue_enqueue_tx_shard(struct wg_tx_shard *shard, struct sk_buff *skb,
+					     unsigned int packets)
+{
+	atomic_set_release(&PACKET_CB(skb)->state, PACKET_STATE_UNCRYPTED);
+	return wg_prev_queue_enqueue(&shard->queue, skb, packets);
+}
+
+/* TX step 2, after dropping peer->tx_seq_lock but in the same RCU-BH section
+ * as step 1: hand the job to an encryption worker. Producing and waking a
+ * worker (an IPI when it is idle) does not need the lock; holding it there
+ * serialized all senders of a peer. Concurrent callers race on the shard
+ * cursor, which is only a hint: at worst a job lands on another CPU.
+ */
+static inline int wg_queue_enqueue_per_device_tx(struct crypt_queue *device_queue,
+						 struct wg_tx_shard *shard, struct sk_buff *skb,
+						 struct workqueue_struct *wq)
 {
 	int target, cpu;
 
-	atomic_set_release(&PACKET_CB(skb)->state, PACKET_STATE_UNCRYPTED);
-	/* We first queue this up for the peer ingestion, but the consumer
-	 * will wait for the state to change to CRYPTED or DEAD before.
-	 */
-	if (unlikely(!wg_prev_queue_enqueue(&shard->queue, skb, packets)))
-		return -ENOSPC;
-
-	/* Then we queue it up in the device queue, which consumes the
-	 * packet as soon as it can.
-	 */
 	target = wg_crypt_queue_next_cpu(device_queue, &shard->crypt_cpu, &shard->crypt_batch,
-					 WG_TX_CRYPT_BATCH);
+					 WG_TX_CRYPT_BATCH, false);
 	cpu = wg_crypt_queue_produce_bh(device_queue, skb, target);
 	if (unlikely(cpu < 0))
 		return -EPIPE;
 	if (unlikely(cpu != target)) {
-		shard->crypt_cpu = cpu;
-		shard->crypt_batch = 0;
+		WRITE_ONCE(shard->crypt_cpu, cpu);
+		WRITE_ONCE(shard->crypt_batch, 0);
 	}
 	queue_work_on(cpu, wq, &per_cpu_ptr(device_queue->worker, cpu)->work);
 	return 0;
@@ -352,7 +365,7 @@ static inline int wg_queue_enqueue_per_device_and_rx_peer(
 	PACKET_CB(skb)->rx_shard = shard_index;
 
 	target = wg_crypt_queue_next_cpu(device_queue, &device_queue->last_cpu, &device_queue->batch,
-					 WG_RX_CRYPT_BATCH);
+					 WG_RX_CRYPT_BATCH, true);
 	cpu = wg_crypt_queue_produce_bh(device_queue, skb, target);
 	if (unlikely(cpu < 0))
 		return -EPIPE;

@@ -3,6 +3,38 @@
 This repository contains the out-of-tree WireGuard kernel module source and
 the metadata required to install it through DKMS.
 
+## Changes From Stock WireGuard
+
+The wire format, handshake and netlink API are unchanged: the stock `wg` tool configures this module, and stock kernel and wireguard-go peers interoperate.
+
+- Routing: IPv6 transmit peer lookup follows the route's gateway/nexthop, and an optional per-peer `allowedroutes` receive policy filters decrypted
+  packets ([Routing Behavior](#routing-behavior), [Allowedroutes](#allowedroutes)).
+- Multicore throughput for a single peer; stock WireGuard decrypts a peer's traffic arriving on one RSS queue and sends it through one serial worker:
+  - [Per-flow UDP source ports](#per-flow-udp-source-ports): each inner flow uses its own outer source port, so the receiver's RSS and ECMP spread one peer's
+    traffic over queues and paths, with per-flow order kept.
+  - [Flow-sharded RX](#flow-sharded-rx): up to 16 RX NAPI shards per peer; one flow cannot hold back another, and replay checks are batched.
+  - [Flow-sharded TX](#flow-sharded-tx): up to 16 TX shards per peer, with encryption spread over CPUs by load and only nonce/order assignment under the
+    peer's lock.
+  - Per-CPU crypto rings that keep work on awake CPUs instead of waking a different CPU per packet.
+  - [Larger replay window](#replay-window-memory): 131,008 packets instead of 8,128, so parallel decryption and multipath reordering are not dropped as
+    replays.
+  - [Larger, packet-counted queues](#queue-limits-and-memory) instead of the stock 1,024-packet per-peer queues, which overflowed silently under load.
+  - [Timer coalescing](#timer-coalescing): per-packet timer updates batched to at most one every 250 ms per peer.
+
+Measured on one peer over a 10 GbE link (16-vCPU VMware VM ↔ 32-CPU host, tunnel MTU 1420, iperf3 TCP over IPv6, 10 s runs). "Before" is the fork without
+the multicore changes:
+
+| Direction             | Streams | Before                         | Now                     |
+|-----------------------|---------|--------------------------------|-------------------------|
+| VM → host             | 4       | 4.4–4.6 Gbit/s, 150k–175k retr | 8.0–8.1 Gbit/s, 0 retr  |
+| host → VM             | 4       | 1.8 Gbit/s, 185k retr          | 7.3–7.7 Gbit/s          |
+| both                  | 8 / 16  | —                              | 8.7 Gbit/s (line rate)  |
+| both                  | 1       | —                              | 2.9–3.2 Gbit/s          |
+
+8.7 Gbit/s is the most TCP can carry through the tunnel on 10 GbE at MTU 1420; plain TCP without the tunnel reaches 9.3 Gbit/s on the same link. The
+remaining host → VM retransmits at 8+ streams come from receive-ring overruns of the VM's NIC, not from the tunnel. A single stream is bound by its
+in-order path: one flow always maps to one TX shard and one RX shard.
+
 ## DKMS install
 
 Install the prerequisites for your distribution first:
@@ -168,9 +200,11 @@ Stock WireGuard sends each peer's packets through one serial worker. This module
 encrypted and sent in parallel while each flow keeps its order.
 
 - The shard count is the largest power of two not above min(16, online CPUs) at peer creation. The inner flow hash selects the shard.
-- Encryption runs first on the sending CPU, which is already awake. When that CPU's crypto ring backs up, the shard spills jobs to CPUs chosen by its own
-  cursor, which starts at the shard's CPU and moves on only when the current CPU also falls behind. Light load stays on a few busy CPUs instead of
-  waking idle ones (deep C-state exits cost up to about 100 µs each); heavy load still fans out to more CPUs.
+- Each shard picks encryption CPUs with its own cursor, which starts at the shard's CPU and moves on only when the current CPU falls behind. Light load
+  stays on a few busy CPUs instead of waking idle ones (deep C-state exits cost up to about 100 µs each); heavy load still fans out to more CPUs.
+  The sending CPU is not preferred: it is often the application's thread, and encrypting there takes CPU time from the sender.
+- Only nonce and order assignment run under the peer's TX lock; handing jobs to encryption workers happens after it is released, so concurrent senders
+  to one peer do not serialize on worker wakeups.
 - Each shard stages up to 1,024 packets while no session key is available; the oldest are dropped first.
 - Nonces are reserved in one contiguous range per staged batch. A peer keeps at most 120,000 packets between its oldest unsent and newest assigned nonce,
   so shards running at different speeds cannot push a receiver running this module outside its replay window.
