@@ -125,19 +125,19 @@ static bool __init wg_crypt_queue_prefer_self_selftest(void)
 
 	local_bh_disable();
 	self = smp_processor_id();
-	if (wg_crypt_queue_next_cpu(&queue, 3, true) != self)
+	if (wg_crypt_queue_next_cpu(&queue, &queue.last_cpu, &queue.batch, 3) != self)
 		goto out_bh;
 	if (ptr_ring_produce(&queue.rings[self], &queue))
 		goto out_bh;
 	for (i = 0; i < 3; ++i) {
-		if (wg_crypt_queue_next_cpu(&queue, 3, true) != self)
+		if (wg_crypt_queue_next_cpu(&queue, &queue.last_cpu, &queue.batch, 3) != self)
 			goto out_bh;
 	}
-	cpu = wg_crypt_queue_next_cpu(&queue, 3, true);
+	cpu = wg_crypt_queue_next_cpu(&queue, &queue.last_cpu, &queue.batch, 3);
 	if ((num_online_cpus() > 1) != (cpu != self))
 		goto out_bh;
 	ptr_ring_consume(&queue.rings[self]);
-	if (wg_crypt_queue_next_cpu(&queue, 3, true) != self ||
+	if (wg_crypt_queue_next_cpu(&queue, &queue.last_cpu, &queue.batch, 3) != self ||
 	    this_cpu_ptr(queue.worker)->self_batch)
 		goto out_bh;
 	success = true;
@@ -149,7 +149,7 @@ out:
 	free_percpu(queue.worker);
 	kfree(queue.rings);
 	if (!success)
-		pr_err("crypt queue RX prefer-self self-test: FAIL\n");
+		pr_err("crypt queue prefer-self self-test: FAIL\n");
 	return success;
 }
 

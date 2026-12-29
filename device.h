@@ -37,8 +37,8 @@ struct multicore_worker {
 	struct work_struct work;
 	struct sk_buff **batch;
 	unsigned int cpu;
-	/* RX: jobs this CPU queued to its own ring since that ring was last seen
-	 * empty; written only by this CPU's softirq.
+	/* Jobs this CPU queued to its own ring since that ring was last seen
+	 * empty; written only by this CPU with BH disabled.
 	 */
 	unsigned int self_batch;
 };

@@ -168,6 +168,9 @@ Stock WireGuard sends each peer's packets through one serial worker. This module
 encrypted and sent in parallel while each flow keeps its order.
 
 - The shard count is the largest power of two not above min(16, online CPUs) at peer creation. The inner flow hash selects the shard.
+- Encryption runs first on the sending CPU, which is already awake. When that CPU's crypto ring backs up, the shard spills jobs to CPUs chosen by its own
+  cursor, which starts at the shard's CPU and moves on only when the current CPU also falls behind. Light load stays on a few busy CPUs instead of
+  waking idle ones (deep C-state exits cost up to about 100 µs each); heavy load still fans out to more CPUs.
 - Each shard stages up to 1,024 packets while no session key is available; the oldest are dropped first.
 - Nonces are reserved in one contiguous range per staged batch. A peer keeps at most 120,000 packets between its oldest unsent and newest assigned nonce,
   so shards running at different speeds cannot push a receiver running this module outside its replay window.

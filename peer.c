@@ -133,6 +133,8 @@ struct wg_peer *wg_peer_create(struct wg_device *wg,
 
 		shard->peer = peer;
 		shard->cpu = cpumask_nth(cpu_index, cpu_online_mask);
+		shard->crypt_cpu = shard->cpu;
+		shard->crypt_batch = 0;
 		u64_stats_init(&shard->tx_bytes_syncp);
 		u64_stats_set(&shard->tx_bytes, 0);
 		wg_prev_queue_init(&shard->queue);

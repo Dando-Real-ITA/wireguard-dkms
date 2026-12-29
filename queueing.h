@@ -147,62 +147,64 @@ enum {
 };
 
 /* Picks the CPU, and so the per-CPU ring, for the next crypt job.
- * RX prefers the calling (softirq) CPU: the skb is cache-hot there and no
- * other CPU needs waking. It takes jobs while its ring is empty, then up to
- * batch_max more until the ring is seen empty again (per-CPU count, so RX CPUs
- * of different peers do not interfere). Beyond that, RX spreads as below but
- * skips the calling CPU.
- * Spreading: while the last CPU's ring is empty its worker keeps up, so jobs
- * stay on that CPU, with no extra wakeups and hot caches. Once its ring backs
- * up, keep using it until the batch counter reaches batch_max, then move to the
- * next online CPU. Keeping a target for a batch matters on RX: waking an idle
- * worker on another CPU costs an IPI, and paying that per packet saturates the
- * CPU of the single RSS queue a peer's outer flow lands on; later
- * queue_work_on() calls find the work pending or running.
- * Callers have BH disabled. Races on last_cpu and batch are harmless: at worst
- * a job lands on another CPU than intended.
+ * Both directions prefer the calling CPU: it is awake and the skb is cache-hot
+ * there, so no other CPU needs waking. RX calls from softirq, TX from the
+ * sender's xmit path. The caller takes jobs while its ring is empty, then up
+ * to batch_max more until the ring is seen empty again (per-CPU count, so the
+ * calling CPUs of different peers or flows do not interfere). Beyond that,
+ * jobs spread as below but skip the calling CPU.
+ * Spreading follows a cursor (*last_cpu, *batch): one per device for RX, one
+ * per TX shard, starting at the shard's CPU, so the shards of a peer spill to
+ * different CPUs. While the cursor CPU's ring is empty its worker keeps up, so
+ * jobs stay on that CPU, with no extra wakeups and hot caches. Once its ring
+ * backs up, keep using it until the batch counter reaches batch_max, then move
+ * to the next online CPU. The fan-out thus follows the backlog: more load backs
+ * up more rings and reaches more CPUs, light load stays on a few awake ones.
+ * Keeping a target for a batch matters on RX: waking an idle worker on another
+ * CPU costs an IPI, and paying that per packet saturates the CPU of the single
+ * RSS queue a peer's outer flow lands on; later queue_work_on() calls find the
+ * work pending or running.
+ * Callers have BH disabled. RX races on the device cursor are harmless: at
+ * worst a job lands on another CPU than intended. TX cursors are serialized by
+ * peer->tx_seq_lock.
  */
-static inline int wg_crypt_queue_next_cpu(struct crypt_queue *queue, unsigned int batch_max,
-					  bool prefer_self)
+static inline int wg_crypt_queue_next_cpu(struct crypt_queue *queue, int *last_cpu,
+					  unsigned int *batch, unsigned int batch_max)
 {
+	struct multicore_worker *w = this_cpu_ptr(queue->worker);
 	int self = smp_processor_id();
 	int cpu;
 	unsigned int n;
 
-	if (prefer_self) {
-		struct multicore_worker *w = this_cpu_ptr(queue->worker);
-
-		/* Lock-free hint; rings are never resized. */
-		if (__ptr_ring_empty(&queue->rings[self])) {
-			if (w->self_batch)
-				w->self_batch = 0;
-			return self;
-		}
-		if (w->self_batch < batch_max) {
-			++w->self_batch;
-			return self;
-		}
+	/* Lock-free hint; rings are never resized. */
+	if (__ptr_ring_empty(&queue->rings[self])) {
+		if (w->self_batch)
+			w->self_batch = 0;
+		return self;
+	}
+	if (w->self_batch < batch_max) {
+		++w->self_batch;
+		return self;
 	}
 
-	cpu = READ_ONCE(queue->last_cpu);
-	if (likely(cpu >= 0 && cpu < nr_cpu_ids && cpu_online(cpu) &&
-		   !(prefer_self && cpu == self))) {
+	cpu = READ_ONCE(*last_cpu);
+	if (likely(cpu >= 0 && cpu < nr_cpu_ids && cpu_online(cpu) && cpu != self)) {
 		/* Lock-free hint; rings are never resized. */
 		if (__ptr_ring_empty(&queue->rings[cpu])) {
-			if (READ_ONCE(queue->batch))
-				WRITE_ONCE(queue->batch, 0);
+			if (READ_ONCE(*batch))
+				WRITE_ONCE(*batch, 0);
 			return cpu;
 		}
-		n = READ_ONCE(queue->batch) + 1;
+		n = READ_ONCE(*batch) + 1;
 		if (n < batch_max) {
-			WRITE_ONCE(queue->batch, n);
+			WRITE_ONCE(*batch, n);
 			return cpu;
 		}
 	}
-	WRITE_ONCE(queue->batch, 0);
-	cpu = wg_cpumask_next_online(&queue->last_cpu);
-	if (prefer_self && cpu == self && num_online_cpus() > 1)
-		cpu = wg_cpumask_next_online(&queue->last_cpu);
+	WRITE_ONCE(*batch, 0);
+	cpu = wg_cpumask_next_online(last_cpu);
+	if (cpu == self && num_online_cpus() > 1)
+		cpu = wg_cpumask_next_online(last_cpu);
 	return cpu;
 }
 
@@ -258,9 +260,9 @@ static inline struct ptr_ring *wg_crypt_queue_worker_ring(struct work_struct *wo
 	return &((struct crypt_queue *)worker->ptr)->rings[worker->cpu];
 }
 
-static inline int wg_queue_enqueue_per_device_and_peer(
-	struct crypt_queue *device_queue, struct prev_queue *peer_queue,
-	struct sk_buff *skb, unsigned int packets, struct workqueue_struct *wq, bool batch)
+static inline int wg_queue_enqueue_per_device_and_tx_shard(
+	struct crypt_queue *device_queue, struct wg_tx_shard *shard,
+	struct sk_buff *skb, unsigned int packets, struct workqueue_struct *wq)
 {
 	int target, cpu;
 
@@ -268,20 +270,20 @@ static inline int wg_queue_enqueue_per_device_and_peer(
 	/* We first queue this up for the peer ingestion, but the consumer
 	 * will wait for the state to change to CRYPTED or DEAD before.
 	 */
-	if (unlikely(!wg_prev_queue_enqueue(peer_queue, skb, packets)))
+	if (unlikely(!wg_prev_queue_enqueue(&shard->queue, skb, packets)))
 		return -ENOSPC;
 
 	/* Then we queue it up in the device queue, which consumes the
 	 * packet as soon as it can.
 	 */
-	target = wg_crypt_queue_next_cpu(device_queue, batch ? WG_RX_CRYPT_BATCH : WG_TX_CRYPT_BATCH,
-					 batch);
+	target = wg_crypt_queue_next_cpu(device_queue, &shard->crypt_cpu, &shard->crypt_batch,
+					 WG_TX_CRYPT_BATCH);
 	cpu = wg_crypt_queue_produce_bh(device_queue, skb, target);
 	if (unlikely(cpu < 0))
 		return -EPIPE;
 	if (unlikely(cpu != target)) {
-		WRITE_ONCE(device_queue->last_cpu, cpu);
-		WRITE_ONCE(device_queue->batch, 0);
+		shard->crypt_cpu = cpu;
+		shard->crypt_batch = 0;
 	}
 	queue_work_on(cpu, wq, &per_cpu_ptr(device_queue->worker, cpu)->work);
 	return 0;
@@ -349,7 +351,8 @@ static inline int wg_queue_enqueue_per_device_and_rx_peer(
 	}
 	PACKET_CB(skb)->rx_shard = shard_index;
 
-	target = wg_crypt_queue_next_cpu(device_queue, WG_RX_CRYPT_BATCH, true);
+	target = wg_crypt_queue_next_cpu(device_queue, &device_queue->last_cpu, &device_queue->batch,
+					 WG_RX_CRYPT_BATCH);
 	cpu = wg_crypt_queue_produce_bh(device_queue, skb, target);
 	if (unlikely(cpu < 0))
 		return -EPIPE;

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Kernel <-> kernel functional matrix: both peers use the loaded module, each in its own netns over veth.
 # Usage: sudo kk-test.sh <path-to-wireguard.ko|intree> <stage...>
-# Stages: basic ports multiflow reorder dup roam rekey churn lifecycle (lifecycle deletes wg0; run it last)
+# Stages: basic ports multiflow reorder dup roam rekey churn lifecycle (deletes and recreates A's wg0)
 #         integrity integrity6 integrity-reorder integrity-dup: 8-stream TCP echo integrity test
 #         (build first: cd tools/integrity && go build -o wg-integrity)
 #         IT_BIN (tools/integrity/wg-integrity), IT_STREAMS (8), IT_DUR (150s for integrity/integrity6, crossing the 120 s rekey; 60s otherwise),
@@ -50,9 +50,12 @@ umask 077
 KA=$($WG genkey); KB=$($WG genkey)
 PA=$(echo "$KA" | $WG pubkey); PB=$(echo "$KB" | $WG pubkey)
 echo "$KA" > $D/ka; echo "$KB" > $D/kb
-$A ip link add wg0 type wireguard
-$A $WG set wg0 private-key $D/ka listen-port 51820 peer "$PB" endpoint 10.98.0.2:51821 allowed-ips 192.168.78.2/32,fd78::2/128
-$A ip addr add 192.168.78.1/24 dev wg0; $A ip addr add fd78::1/64 dev wg0 nodad; $A ip link set wg0 up
+wg0_a() {
+	$A ip link add wg0 type wireguard
+	$A $WG set wg0 private-key $D/ka listen-port 51820 peer "$PB" endpoint 10.98.0.2:51821 allowed-ips 192.168.78.2/32,fd78::2/128
+	$A ip addr add 192.168.78.1/24 dev wg0; $A ip addr add fd78::1/64 dev wg0 nodad; $A ip link set wg0 up
+}
+wg0_a
 $B ip link add wg0 type wireguard
 $B $WG set wg0 private-key $D/kb listen-port 51821 peer "$PA" endpoint 10.98.0.1:51820 allowed-ips 192.168.78.1/32,fd78::1/128
 $B ip addr add 192.168.78.2/24 dev wg0; $B ip addr add fd78::2/64 dev wg0 nodad; $B ip link set wg0 up
@@ -201,6 +204,8 @@ lifecycle)
 	IP=$!
 	sleep 3; $A ip link del wg0; echo "A wg0 deleted under load"
 	wait $IP
+	wg0_a
+	$B ping -c 1 -w 10 192.168.78.1 >/dev/null && echo "ping after A wg0 recreated: ok" || fail "ping after A wg0 recreated"
 	;;
 integrity)
 	run_integrity 192.168.78.1 ${IT_DUR:-150s} ${IT_RING:-1G} ${IT_PREFILL:-100M}

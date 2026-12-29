@@ -40,6 +40,9 @@ struct wg_tx_shard {
 	struct prev_queue queue;
 	struct work_struct work;
 	unsigned int cpu;
+	/* Encrypt CPU cursor for this shard's spill jobs; under peer->tx_seq_lock. */
+	int crypt_cpu;
+	unsigned int crypt_batch;
 	/* U64_MAX when idle; otherwise oldest sequence queued or being sent. */
 	atomic64_t tx_seq_oldest;
 	struct u64_stats_sync tx_bytes_syncp;

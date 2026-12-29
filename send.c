@@ -493,8 +493,7 @@ void wg_packet_encrypt_worker(struct work_struct *work)
 static bool wg_packet_create_data(struct wg_peer *peer, struct sk_buff *first)
 {
 	struct wg_device *wg = peer->device;
-	struct prev_queue *tx_queue =
-		&peer->tx_shards[PACKET_CB(first)->tx_shard].queue;
+	struct wg_tx_shard *shard = &peer->tx_shards[PACKET_CB(first)->tx_shard];
 	struct sk_buff *skb, *next;
 	unsigned int packets = 0;
 	int ret = -EINVAL;
@@ -506,8 +505,8 @@ static bool wg_packet_create_data(struct wg_peer *peer, struct sk_buff *first)
 	if (unlikely(READ_ONCE(peer->is_dead)))
 		goto err;
 
-	ret = wg_queue_enqueue_per_device_and_peer(&wg->encrypt_queue, tx_queue, first,
-						   packets, wg->packet_crypt_wq, false);
+	ret = wg_queue_enqueue_per_device_and_tx_shard(&wg->encrypt_queue, shard, first,
+						       packets, wg->packet_crypt_wq);
 	if (unlikely(ret == -EPIPE))
 		wg_queue_enqueue_per_peer_tx(first, PACKET_STATE_DEAD);
 err:
