@@ -150,10 +150,11 @@ skb hash selects the shard; stock peers that send from one outer port continue
 to use one shard.
 
 Within a shard, a decrypted packet may pass an undecrypted packet from another
-flow, but not an earlier packet with the same outer flow hash. To protect
-WireGuard's replay window when shards progress at different rates, packets
-more than half a replay window ahead of the oldest queued packet for that
-keypair are dropped and counted in `rx_dropped`.
+flow, but not an earlier packet with the same outer flow hash. Shards validate
+against the stock replay bitmap concurrently; it is exact in any order, so a
+fresh packet is never held back or dropped because of an older pending one. A
+packet that other shards leave more than a full window behind is rejected as
+too old, exactly as if it had arrived that late, and counted in `rx_dropped`.
 Ready packets using the same keypair are replay-checked in bounded groups, so
 normal batches amortize replay-counter lock acquisition across packets while
 retaining individual accept/reject decisions.

@@ -484,117 +484,28 @@ packet_processed:
 	dev_kfree_skb(skb);
 }
 
-static u64 wg_packet_rx_pending_floor(struct wg_peer *peer,
-				      struct noise_keypair *keypair)
-{
-	struct noise_replay_counter *counter = &keypair->receiving_counter;
-	u64 floor = U64_MAX;
-	unsigned int i;
-	unsigned int shard_count = smp_load_acquire(&peer->rx_shard_count);
-
-	for (i = 0; i < shard_count; ++i) {
-		struct wg_rx_shard *shard = i ?
-			&peer->rx_shards_extra[i - 1] : &peer->rx_shard0;
-		struct sk_buff *skb;
-		u64 shard_floor = U64_MAX;
-
-		/* Enqueue lowers the floor under this same lock. */
-		spin_lock(&shard->queue.lock);
-		skb_queue_walk(&shard->queue, skb) {
-			if (PACKET_CB(skb)->keypair == keypair &&
-			    atomic_read_acquire(&PACKET_CB(skb)->state) !=
-				    PACKET_STATE_DEAD)
-				shard_floor = min(shard_floor,
-						  PACKET_CB(skb)->nonce);
-		}
-		noise_replay_floor_set(counter, i, shard_floor);
-		spin_unlock(&shard->queue.lock);
-		floor = min(floor, shard_floor);
-	}
-	return floor;
-}
-
-/* Lockless: a concurrent enqueue missed here is ordered after this batch, the
- * same as a packet arriving late, so stock replay-window semantics still hold.
- * A stale-low floor only causes an extra rescan.
- */
-static u64 wg_packet_rx_pending_floor_cached(
-	struct noise_replay_counter *counter)
-{
-	u64 floor = U64_MAX;
-	unsigned int i;
-
-	for (i = 0; i < WG_RX_MAX_SHARDS; ++i)
-		floor = min(floor, noise_replay_floor_read(counter, i));
-	return floor;
-}
-
-static bool wg_packet_rx_counter_distance_safe(u64 floor, u64 nonce)
-{
-	return floor == U64_MAX || nonce <= floor ||
-	       nonce - floor <= COUNTER_WINDOW_SIZE / 2;
-}
-
 #define WG_RX_REPLAY_BATCH_MAX 64
 /* How many packets past the batch limit dequeue may look at, to bypass flows
  * blocked by an undecrypted head; bounds the walk so it stays O(1) per call.
  */
 #define WG_RX_SCAN_LOOKAHEAD 64
 
-static u64 wg_packet_rx_counter_batch_floor(struct sk_buff **batch,
-					    unsigned int count)
+/* The stock replay bitmap is exact in any validation order, so shards can
+ * validate concurrently. A packet left more than a window behind by other
+ * shards is rejected as too old, as it would be if it had arrived that late.
+ */
+static void wg_packet_rx_counter_validate_batch(struct sk_buff **batch,
+						bool *valid, unsigned int count)
 {
-	u64 floor = U64_MAX;
+	struct noise_replay_counter *counter =
+		&PACKET_CB(batch[0])->keypair->receiving_counter;
 	unsigned int i;
 
+	spin_lock(&counter->lock);
 	for (i = 0; i < count; ++i)
-		floor = min(floor, PACKET_CB(batch[i])->nonce);
-	return floor;
-}
-
-static unsigned int wg_packet_rx_counter_validate_batch(
-	struct wg_peer *peer, struct sk_buff **batch, bool *valid,
-	unsigned int count)
-{
-	struct noise_keypair *keypair = PACKET_CB(batch[0])->keypair;
-	struct noise_replay_counter *counter = &keypair->receiving_counter;
-	unsigned int i = 0;
-
-	while (i < count) {
-		u64 floor;
-
-		spin_lock(&counter->lock);
-		floor = wg_packet_rx_pending_floor_cached(counter);
-		if (!wg_packet_rx_counter_distance_safe(
-			    floor, PACKET_CB(batch[i])->nonce)) {
-			/* The queue walk can be long; recheck floors after it. */
-			spin_unlock(&counter->lock);
-			wg_packet_rx_pending_floor(peer, keypair);
-			spin_lock(&counter->lock);
-			floor = wg_packet_rx_pending_floor_cached(counter);
-			if (!wg_packet_rx_counter_distance_safe(
-				    floor, PACKET_CB(batch[i])->nonce)) {
-				if (floor == wg_packet_rx_counter_batch_floor(batch, i)) {
-					spin_unlock(&counter->lock);
-					return i;
-				}
-				valid[i++] = false;
-				spin_unlock(&counter->lock);
-				continue;
-			}
-		}
-
-		do {
-			valid[i] = __counter_validate(
-				counter, PACKET_CB(batch[i])->nonce);
-			++i;
-		} while (i < count &&
-			 wg_packet_rx_counter_distance_safe(
-				 floor,
-				 PACKET_CB(batch[i])->nonce));
-		spin_unlock(&counter->lock);
-	}
-	return count;
+		valid[i] = __counter_validate(counter,
+					      PACKET_CB(batch[i])->nonce);
+	spin_unlock(&counter->lock);
 }
 
 static unsigned int wg_packet_rx_dequeue_ready(struct wg_peer *peer,
@@ -674,8 +585,8 @@ retry:
 
 	state = atomic_read_acquire(&PACKET_CB(batch[0])->state);
 	if (state == PACKET_STATE_CRYPTED) {
-		batch_count = wg_packet_rx_counter_validate_batch(
-			peer, batch, counter_valid, batch_count);
+		wg_packet_rx_counter_validate_batch(batch, counter_valid,
+						    batch_count);
 		for (i = 0; i < batch_count; ++i) {
 			if (!counter_valid[i])
 				DEV_STATS_INC(peer->device->dev, rx_dropped);
@@ -706,14 +617,8 @@ bool __init wg_packet_rx_selftest(void)
 	struct sk_buff *batch[3];
 	bool counter_valid[ARRAY_SIZE(batch)];
 	atomic_t queue_counts[2];
-	unsigned int batch_count = 0, validated_count, i;
+	unsigned int batch_count = 0, i;
 	bool success = false;
-
-	if (wg_packet_rx_counter_distance_safe(0, COUNTER_WINDOW_SIZE / 2 + 1) ||
-	    !wg_packet_rx_counter_distance_safe(0, COUNTER_WINDOW_SIZE / 2) ||
-	    !wg_packet_rx_counter_distance_safe(2, 1) ||
-	    !wg_packet_rx_counter_distance_safe(U64_MAX, U64_MAX - 1))
-		goto err_distance;
 
 	atomic_set(&queue_counts[0], MAX_QUEUED_PACKETS_RX_PER_SHARD - 1);
 	atomic_set(&queue_counts[1], 0);
@@ -743,34 +648,33 @@ bool __init wg_packet_rx_selftest(void)
 	peer->rx_shard_count = 1;
 	peer->rx_shard0.peer = peer;
 	atomic_set(&peer->rx_active, 0);
-	noise_replay_counter_init(&keypair->receiving_counter);
-	noise_replay_floor_set(&keypair->receiving_counter, 0, 100);
-	noise_replay_floor_set(&keypair->receiving_counter, 1, 50);
-	if (wg_packet_rx_pending_floor_cached(
-		    &keypair->receiving_counter) != 50)
-		goto err_floor;
-	noise_replay_floor_set(&keypair->receiving_counter, 0, 0);
-	noise_replay_floor_set(&keypair->receiving_counter, 1, U64_MAX);
+	spin_lock_init(&keypair->receiving_counter.lock);
 
+	/* A candidate far ahead of a still-queued older packet is accepted, and
+	 * the older one stays valid while inside the window.
+	 */
+	PACKET_CB(head)->keypair = keypair;
+	PACKET_CB(same_flow)->keypair = keypair;
+	PACKET_CB(other_flow)->keypair = keypair;
+	PACKET_CB(head)->nonce = COUNTER_WINDOW_SIZE + 1;
+	PACKET_CB(same_flow)->nonce = 0;
+	PACKET_CB(other_flow)->nonce = 1;
+	atomic_set(&PACKET_CB(other_flow)->state, PACKET_STATE_CRYPTED);
+	skb_queue_tail(&peer->rx_shard0.queue, other_flow);
 	batch[0] = head;
 	batch[1] = same_flow;
-	batch[2] = other_flow;
-	for (i = 0; i < ARRAY_SIZE(batch); ++i) {
-		PACKET_CB(batch[i])->keypair = keypair;
-		PACKET_CB(batch[i])->nonce = COUNTER_WINDOW_SIZE + i;
-	}
-	PACKET_CB(batch[2])->nonce = COUNTER_WINDOW_SIZE;
-	validated_count = wg_packet_rx_counter_validate_batch(
-		peer, batch, counter_valid, ARRAY_SIZE(batch));
-	if (validated_count != ARRAY_SIZE(batch) || !counter_valid[0] ||
-	    !counter_valid[1] || counter_valid[2])
-		goto out;
-	batch_count = 0;
+	wg_packet_rx_counter_validate_batch(batch, counter_valid, 2);
+	skb_unlink(other_flow, &peer->rx_shard0.queue);
+	if (!counter_valid[0] || counter_valid[1])
+		goto err_window;
+	batch[0] = other_flow;
+	wg_packet_rx_counter_validate_batch(batch, counter_valid, 1);
+	if (!counter_valid[0])
+		goto err_window;
 
 	memset(keypair->receiving_counter.backtrack, 0,
 	       sizeof(keypair->receiving_counter.backtrack));
 	keypair->receiving_counter.counter = 0;
-	noise_replay_floor_set(&keypair->receiving_counter, 0, 0);
 
 #define RX_TEST_PACKET(_skb, _nonce, _hash, _state) do { \
 	PACKET_CB(_skb)->keypair = keypair; \
@@ -817,21 +721,14 @@ bool __init wg_packet_rx_selftest(void)
 		dev_kfree_skb(batch[i]);
 	}
 	batch_count = 0;
-	if (wg_packet_rx_pending_floor(peer, keypair) != U64_MAX ||
-	    wg_packet_rx_pending_floor_cached(
-		    &keypair->receiving_counter) != U64_MAX)
-		goto out;
 	success = true;
 	goto out;
 
-err_distance:
-	pr_err("RX shard self-test counter-distance boundary: FAIL\n");
-	return false;
 err_queue_cap:
 	pr_err("RX shard self-test per-shard queue cap: FAIL\n");
 	return false;
-err_floor:
-	pr_err("RX shard self-test per-shard replay floor: FAIL\n");
+err_window:
+	pr_err("RX shard self-test replay window: FAIL\n");
 	goto out;
 out:
 	for (i = 0; i < batch_count; ++i)
@@ -887,7 +784,7 @@ int wg_packet_rx_poll(struct napi_struct *napi, int budget)
 				     !counter_valid[i])) {
 				if (state == PACKET_STATE_CRYPTED &&
 				    !counter_valid[i])
-					net_dbg_ratelimited("%s: Packet has invalid or too-distant nonce %llu (max %llu)\n",
+					net_dbg_ratelimited("%s: Packet has invalid nonce %llu (max %llu)\n",
 							    peer->device->dev->name,
 							    PACKET_CB(skb)->nonce,
 							    READ_ONCE(keypair->receiving_counter.counter));

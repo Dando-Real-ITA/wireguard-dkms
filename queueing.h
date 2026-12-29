@@ -287,30 +287,12 @@ static inline int wg_queue_enqueue_per_device_and_peer(
 	return 0;
 }
 
-/* Lowering the floor and queueing under one lock lets a floor rescan, which
- * holds the same lock, never miss a queued packet.
- */
-static inline void wg_rx_shard_queue_tail_locked(
-	struct wg_rx_shard *shard, struct noise_replay_counter *counter,
-	unsigned int shard_index, struct sk_buff *skb)
-{
-	u64 nonce = PACKET_CB(skb)->nonce;
-
-	lockdep_assert_held(&shard->queue.lock);
-	/* Nonces mostly increase, so this rarely dirties the floor cacheline. */
-	if (unlikely(nonce < noise_replay_floor_read(counter, shard_index)))
-		noise_replay_floor_set(counter, shard_index, nonce);
-	__skb_queue_tail(&shard->queue, skb);
-}
-
 static inline int wg_queue_enqueue_per_device_and_rx_peer(
 	struct crypt_queue *device_queue, struct wg_peer *peer,
 	struct sk_buff *skb, struct workqueue_struct *wq)
 {
 	unsigned int shard_index;
 	struct wg_rx_shard *shard;
-	struct noise_replay_counter *counter =
-		&PACKET_CB(skb)->keypair->receiving_counter;
 	unsigned int shard_count;
 	u32 hash;
 	int target, cpu;
@@ -329,8 +311,7 @@ static inline int wg_queue_enqueue_per_device_and_rx_peer(
 			if (unlikely(!wg_rx_queue_reserve(&shard->queue_count)))
 				return -ENOSPC;
 			spin_lock_bh(&shard->queue.lock);
-			wg_rx_shard_queue_tail_locked(shard, counter, shard_index,
-						      skb);
+			__skb_queue_tail(&shard->queue, skb);
 			spin_unlock_bh(&shard->queue.lock);
 			break;
 		}
@@ -347,7 +328,7 @@ static inline int wg_queue_enqueue_per_device_and_rx_peer(
 		}
 		shard_index = 0;
 		spin_lock(&shard->queue.lock);
-		wg_rx_shard_queue_tail_locked(shard, counter, shard_index, skb);
+		__skb_queue_tail(&shard->queue, skb);
 		spin_unlock(&shard->queue.lock);
 
 		if (peer->rx_shard_target_count > 1 &&
