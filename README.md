@@ -211,3 +211,8 @@ event bit without locking, and applies all pending timer updates for a peer in o
   newer traffic has made unnecessary.
 - Persistent keepalive is measured from the last authenticated packet sent or received. If it expires before a pending batch is applied, the callback re-arms
   it to the correct deadline instead of sending.
+
+## Testing
+
+Test scripts (kernel <-> kernel and kernel <-> wireguard-go matrices, remote-peer throughput and timer tests, and a TCP data-integrity harness) are in
+[tools/](tools/README.md).

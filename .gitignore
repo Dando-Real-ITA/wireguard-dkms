@@ -52,3 +52,7 @@ Mkfile.old
 dkms.package_version.conf
 
 .vscode/
+# test tools: site settings and built harness
+tools/site.conf
+tools/integrity/wg-integrity
+!tools/integrity/go.mod

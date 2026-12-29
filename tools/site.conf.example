@@ -1,0 +1,28 @@
+# Site settings for the test tools. Copy to tools/site.conf (gitignored) and edit.
+# Shell syntax: sourced by the local scripts, and prepended to peer-remote.sh when it runs on the remote host.
+
+# Stock tools (kk-test.sh, interop.sh, peer-local.sh). Defaults: wg / wireguard-go from PATH.
+#WG=/usr/local/src/wireguard-tools/src/wg
+#WGGO=/usr/local/src/wireguard-go/wireguard-go
+
+# SSH agent socket used for the remote host (optional).
+#SSH_AUTH_SOCK=/run/user/1000/openssh_agent
+
+# Remote test peer: runs the module under test as its loaded wireguard; needs passwordless sudo, wg and iperf3.
+REMOTE=user@peer.example.net
+REMOTE_UNDERLAY=2001:db8:1::10        # remote address on the shared network (outer UDP endpoint)
+LOCAL_UNDERLAY=2001:db8:1::20         # this host's address facing the remote
+LOCAL_IFACE=eth0                      # this host's NIC towards the remote (packet captures)
+TEST_PORT=5184                        # UDP port of the test interfaces on both ends
+
+# Tunnel addressing. Link-local addresses are never announced.
+REMOTE_LL=fe80::10
+LOCAL_LL=fe80::20
+
+# Optional: a routed address for this host's test netns, reachable through the remote (the remote adds a /128 route via LOCAL_LL,
+# which its routing daemon may announce), and a third host reachable through the remote for routed tests (peer-local.sh test/iperf).
+LOCAL_ROUTED_IP=
+VIA_REMOTE_HOST=
+
+# Optional: babeld control socket on the remote, only used by "peer-remote.sh status".
+BABEL_SOCK=
