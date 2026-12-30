@@ -441,6 +441,14 @@ void wg_timers_handshake_complete(struct wg_peer *peer)
  */
 void wg_timers_session_derived(struct wg_peer *peer)
 {
+	if (unlikely(READ_ONCE(peer->tx_single_port)) &&
+	    time_after(jiffies, READ_ONCE(peer->tx_single_port_seen) +
+				WG_TX_SINGLE_PORT_RETRY * HZ)) {
+		WRITE_ONCE(peer->tx_single_port, false);
+		net_dbg_ratelimited("%s: Peer %llu sent no data to our extra source ports for %u s; sending from all ports again\n",
+				    peer->device->dev->name, peer->internal_id,
+				    WG_TX_SINGLE_PORT_RETRY);
+	}
 	mod_peer_timer(peer, &peer->timer_zero_key_material,
 		       jiffies + REJECT_AFTER_TIME * 3 * HZ);
 }

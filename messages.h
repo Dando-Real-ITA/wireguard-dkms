@@ -55,7 +55,9 @@ enum limits {
 	/* TX packets per peer, shared by all TX shards. */
 	MAX_QUEUED_PACKETS_TX_PER_PEER = 65536, /* TODO: replace this with DQL */
 	MAX_QUEUED_PACKETS_RX_PER_SHARD = 16384,
-	/* Keep local TX counter distance inside the modded replay window. */
+	/* Nonce distance past which the TX worker drops a packet as stale, inside
+	 * the modded replay window.
+	 */
 	MAX_INFLIGHT_PACKETS = 120000,
 	/* Device encrypt/decrypt capacity, independent of peer RX shard limits.
 	 */

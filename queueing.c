@@ -5,8 +5,67 @@
 
 #include "queueing.h"
 #include <linux/init.h>
+#include <linux/moduleparam.h>
 #include <linux/skb_array.h>
+#include <linux/sysfs.h>
+#include <linux/tick.h>
 #include <linux/topology.h>
+
+DEFINE_PER_CPU_SHARED_ALIGNED(struct wg_cpu_load, wg_cpu_load);
+
+unsigned int wg_busy_spread_pct = 90;
+module_param_named(busy_spread_pct, wg_busy_spread_pct, uint, 0644);
+MODULE_PARM_DESC(busy_spread_pct,
+		 "Busy percent at which a CPU counts as saturated and crypt jobs and TX send workers move off it (0: only queue depth decides)");
+
+static int wg_cpu_busy_get(char *buffer, const struct kernel_param *kp)
+{
+	int cpu, len = 0;
+
+	for_each_online_cpu(cpu)
+		len += sysfs_emit_at(buffer, len, "%s%u", len ? " " : "",
+				     READ_ONCE(per_cpu(wg_cpu_load, cpu).busy));
+	len += sysfs_emit_at(buffer, len, "\n");
+	return len;
+}
+
+static const struct kernel_param_ops wg_cpu_busy_ops = {
+	.get = wg_cpu_busy_get,
+};
+module_param_cb(cpu_busy, &wg_cpu_busy_ops, NULL, 0444);
+MODULE_PARM_DESC(cpu_busy,
+		 "Last sampled busy percent per online CPU, as used by busy_spread_pct (sampled only while traffic asks)");
+
+/* Takes a new sample when stamp is still the last one; a racing caller that
+ * lost the cmpxchg returns the previous value. The first sample, or one after
+ * a long gap, only sets the baseline.
+ */
+unsigned int wg_cpu_load_refresh(int cpu, struct wg_cpu_load *load, unsigned long stamp)
+{
+	unsigned long now = jiffies;
+	u64 idle, iowait, wall, d_idle, d_wall;
+	unsigned int busy = 0;
+
+	if (cmpxchg(&load->stamp, stamp, now) != stamp)
+		return READ_ONCE(load->busy);
+	idle = get_cpu_idle_time_us(cpu, &wall);
+	if (idle == (u64)-1)
+		goto out;
+	iowait = get_cpu_iowait_time_us(cpu, NULL);
+	if (iowait != (u64)-1)
+		idle += iowait;
+	d_idle = idle - load->idle_us;
+	d_wall = wall - load->wall_us;
+	load->idle_us = idle;
+	load->wall_us = wall;
+	if (now - stamp > 8 * WG_CPU_LOAD_PERIOD || !d_wall)
+		goto out;
+	busy = d_idle >= d_wall ? 0 : 100 - div64_u64(d_idle * 100, d_wall);
+	busy = (READ_ONCE(load->busy) + busy + 1) / 2;
+out:
+	WRITE_ONCE(load->busy, busy);
+	return busy;
+}
 
 struct multicore_worker __percpu *
 wg_packet_percpu_multicore_worker_alloc(work_func_t function, void *ptr)
@@ -26,6 +85,7 @@ wg_packet_percpu_multicore_worker_alloc(work_func_t function, void *ptr)
 		w->cpu = cpu;
 		w->batch = NULL;
 		w->self_batch = 0;
+		w->self_spill = 0;
 		INIT_WORK(&w->work, function);
 	}
 	if (crypt_worker) {
@@ -107,13 +167,88 @@ out:
 	return success;
 }
 
+static bool __init wg_prev_queue_cursor_selftest(void)
+{
+	struct prev_queue_cursor cur;
+	struct prev_queue queue;
+	struct sk_buff *skbs;
+	bool success = false;
+	unsigned int i;
+
+	skbs = kcalloc(7, sizeof(*skbs), GFP_KERNEL);
+	if (!skbs)
+		return false;
+	wg_prev_queue_init(&queue);
+	for (i = 0; i < 4; ++i)
+		wg_prev_queue_enqueue(&queue, &skbs[i], 1);
+
+	/* Behind the peeked 0: 1, 2; 3 is the producers' tail and stays. */
+	if (wg_prev_queue_peek(&queue) != &skbs[0])
+		goto out;
+	wg_prev_queue_cursor_init(&queue, &cur);
+	if (cur.entry != &skbs[1])
+		goto out;
+	wg_prev_queue_cursor_advance(&queue, &cur);
+	if (cur.entry != &skbs[2] ||
+	    wg_prev_queue_cursor_unlink(&queue, &cur) != &skbs[2] || cur.entry)
+		goto out;
+	wg_prev_queue_uncount(&queue, &skbs[2]);
+	wg_prev_queue_drop_peeked(&queue);
+	wg_prev_queue_uncount(&queue, &skbs[0]);
+	if (wg_prev_queue_dequeue(&queue) != &skbs[1] ||
+	    wg_prev_queue_dequeue(&queue) != &skbs[3] ||
+	    wg_prev_queue_dequeue(&queue))
+		goto out;
+
+	/* The stub now leads the queue: unlink right after it. */
+	for (i = 4; i < 7; ++i)
+		wg_prev_queue_enqueue(&queue, &skbs[i], 1);
+	wg_prev_queue_cursor_init(&queue, &cur);
+	if (cur.entry != &skbs[4] ||
+	    wg_prev_queue_cursor_unlink(&queue, &cur) != &skbs[4] ||
+	    cur.entry != &skbs[5])
+		goto out;
+	wg_prev_queue_uncount(&queue, &skbs[4]);
+	wg_prev_queue_cursor_advance(&queue, &cur);
+	if (cur.entry || wg_prev_queue_dequeue(&queue) != &skbs[5] ||
+	    wg_prev_queue_dequeue(&queue) != &skbs[6] ||
+	    wg_prev_queue_dequeue(&queue) || atomic_read(&queue.count))
+		goto out;
+	success = true;
+out:
+	kfree(skbs);
+	if (!success)
+		pr_err("TX queue cursor self-test: FAIL\n");
+	return success;
+}
+
+static bool __init wg_self_spill_selftest(void)
+{
+	unsigned int spill = 0, i;
+
+	/* Saturated: one more eighth per step, capped; dead band holds. */
+	for (i = 0; i < WG_SELF_SPILL_STEPS + 2; ++i)
+		spill = wg_self_spill_step(spill, 95, 90);
+	if (spill != WG_SELF_SPILL_STEPS ||
+	    wg_self_spill_step(spill, 80, 90) != spill ||
+	    wg_self_spill_step(spill, 74, 90) != spill - 1 ||
+	    wg_self_spill_step(0, 10, 90) || wg_self_spill_step(5, 100, 0)) {
+		pr_err("crypt queue self spill self-test: FAIL\n");
+		return false;
+	}
+	return true;
+}
+
 static bool __init wg_crypt_queue_prefer_self_selftest(void)
 {
 	struct crypt_queue queue = { .last_cpu = -1 };
 	unsigned int i, ring_count = 0;
 	int self, cpu;
+	unsigned int spread_pct = wg_busy_spread_pct;
 	bool success = false;
 
+	/* The queue-depth rules alone; the load of the test CPU is unknown. */
+	wg_busy_spread_pct = 0;
 	queue.rings = kcalloc(nr_cpu_ids, sizeof(*queue.rings), GFP_KERNEL);
 	queue.worker = alloc_percpu(struct multicore_worker);
 	if (!queue.rings || !queue.worker)
@@ -148,6 +283,7 @@ out:
 		ptr_ring_cleanup(&queue.rings[i], NULL);
 	free_percpu(queue.worker);
 	kfree(queue.rings);
+	wg_busy_spread_pct = spread_pct;
 	if (!success)
 		pr_err("crypt queue prefer-self self-test: FAIL\n");
 	return success;
@@ -160,9 +296,10 @@ bool __init wg_packet_queue_batch_selftest(void)
 	unsigned int count, i;
 	bool ring_initialized = false, success = false;
 
-	if (!wg_crypt_queue_prefer_self_selftest())
+	if (!wg_self_spill_selftest() || !wg_crypt_queue_prefer_self_selftest())
 		return false;
-	if (!wg_prev_queue_shared_count_selftest())
+	if (!wg_prev_queue_shared_count_selftest() ||
+	    !wg_prev_queue_cursor_selftest())
 		return false;
 
 	skbs = kcalloc(WG_CRYPT_CHUNK_PACKETS + 2, sizeof(*skbs), GFP_KERNEL);
@@ -368,9 +505,9 @@ bool wg_prev_queue_enqueue(struct prev_queue *queue, struct sk_buff *skb, unsign
 	return true;
 }
 
-struct sk_buff *wg_prev_queue_dequeue(struct prev_queue *queue)
+/* Like dequeue, but the entry stays accounted until wg_prev_queue_uncount(). */
+struct sk_buff *wg_prev_queue_take(struct prev_queue *queue)
 {
-	atomic_t *count_ptr = queue->shared_count ? queue->shared_count : &queue->count;
 	struct sk_buff *tail = queue->tail, *next = smp_load_acquire(&NEXT(tail));
 
 	if (tail == STUB(queue)) {
@@ -382,7 +519,6 @@ struct sk_buff *wg_prev_queue_dequeue(struct prev_queue *queue)
 	}
 	if (next) {
 		queue->tail = next;
-		atomic_sub(PACKET_CB(tail)->queued, count_ptr);
 		return tail;
 	}
 	if (tail != READ_ONCE(queue->head))
@@ -391,10 +527,81 @@ struct sk_buff *wg_prev_queue_dequeue(struct prev_queue *queue)
 	next = smp_load_acquire(&NEXT(tail));
 	if (next) {
 		queue->tail = next;
-		atomic_sub(PACKET_CB(tail)->queued, count_ptr);
 		return tail;
 	}
 	return NULL;
+}
+
+void wg_prev_queue_uncount(struct prev_queue *queue, struct sk_buff *skb)
+{
+	atomic_sub(PACKET_CB(skb)->queued,
+		   queue->shared_count ? queue->shared_count : &queue->count);
+}
+
+/* Single consumer. The cursor walks the entries after the peeked one in queue
+ * order, skipping the stub. It stops before an entry without a successor: that
+ * is the producers' tail, which a producer may be linking after, so it must
+ * stay in place. Any entry before it can be unlinked, as producers only write
+ * the link of the tail.
+ */
+static void wg_prev_queue_cursor_settle(struct prev_queue *queue,
+					struct prev_queue_cursor *cur)
+{
+	struct sk_buff *next;
+
+	while (cur->entry) {
+		next = smp_load_acquire(&NEXT(cur->entry));
+		if (!next) {
+			cur->entry = NULL;
+			return;
+		}
+		if (cur->entry != STUB(queue)) {
+			cur->next = next;
+			return;
+		}
+		cur->prev = cur->entry;
+		cur->entry = next;
+	}
+}
+
+void wg_prev_queue_cursor_init(struct prev_queue *queue,
+			       struct prev_queue_cursor *cur)
+{
+	cur->prev = NULL;
+	cur->entry = queue->tail;
+	wg_prev_queue_cursor_settle(queue, cur);
+}
+
+void wg_prev_queue_cursor_advance(struct prev_queue *queue,
+				  struct prev_queue_cursor *cur)
+{
+	cur->prev = cur->entry;
+	cur->entry = cur->next;
+	wg_prev_queue_cursor_settle(queue, cur);
+}
+
+/* Unlinks the cursor's entry, still accounted, and moves to the next one. */
+struct sk_buff *wg_prev_queue_cursor_unlink(struct prev_queue *queue,
+					    struct prev_queue_cursor *cur)
+{
+	struct sk_buff *skb = cur->entry;
+
+	if (cur->prev)
+		NEXT(cur->prev) = cur->next;
+	else
+		queue->tail = cur->next;
+	cur->entry = cur->next;
+	wg_prev_queue_cursor_settle(queue, cur);
+	return skb;
+}
+
+struct sk_buff *wg_prev_queue_dequeue(struct prev_queue *queue)
+{
+	struct sk_buff *skb = wg_prev_queue_take(queue);
+
+	if (skb)
+		wg_prev_queue_uncount(queue, skb);
+	return skb;
 }
 
 #undef NEXT

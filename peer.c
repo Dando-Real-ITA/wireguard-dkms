@@ -122,8 +122,6 @@ struct wg_peer *wg_peer_create(struct wg_device *wg,
 	spin_lock_init(&peer->keypairs.keypair_update_lock);
 	INIT_WORK(&peer->transmit_handshake_work, wg_packet_handshake_send_worker);
 	atomic_set(&peer->tx_queue_count, 0);
-	spin_lock_init(&peer->tx_seq_lock);
-	peer->tx_seq_next = 0;
 	atomic64_set(&peer->control_tx_bytes, 0);
 	atomic64_set(&peer->control_rx_bytes, 0);
 	spin_lock_init(&peer->endpoint_lock);
@@ -139,7 +137,8 @@ struct wg_peer *wg_peer_create(struct wg_device *wg,
 		u64_stats_set(&shard->tx_bytes, 0);
 		wg_prev_queue_init(&shard->queue);
 		shard->queue.shared_count = &peer->tx_queue_count;
-		atomic64_set(&shard->tx_seq_oldest, U64_MAX);
+		shard->flows_seen = 0;
+		spin_lock_init(&shard->send_lock);
 		INIT_WORK(&shard->work, wg_packet_tx_worker);
 		skb_queue_head_init(&peer->staged_packet_queues[i]);
 	}

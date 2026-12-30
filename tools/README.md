@@ -17,14 +17,14 @@ cp tools/site.conf.example tools/site.conf    # gitignored; edit for your hosts 
 `site.conf` is plain shell. `WG` / `WGGO` point to the stock `wg` tool and `wireguard-go` (default: from `PATH`). The remote settings are only needed by
 the remote tests.
 
-Requirements: `iproute2`, `iperf3`, `tcpdump`, `python3`, `ping`; `tc` (netem) for the reorder/dup stages; `nft` and `socat` for `timer-test.sh`;
+Requirements: `iproute2`, `iperf3`, `tcpdump`, `python3`, `ping`; `tc` (netem) for the reorder/dup stages; `netperf` for the latency stage; `nft` and `socat` for `timer-test.sh`;
 Go ≥ 1.22 for the integrity harness.
 
 ## Single host, no network needed (run as root)
 
 | Script | What it tests |
 |---|---|
-| `kk-test.sh <ko> <stage...>` | Kernel ↔ kernel, both peers running `<ko>` in netns `wgA`/`wgB`. Stages: `basic ports multiflow reorder dup roam rekey churn lifecycle integrity integrity6 integrity-reorder integrity-dup`. See the header for env options (`IT_*`, `DYNDBG`, `PCAP`, `DELAY`). |
+| `kk-test.sh <ko> <stage...>` | Kernel ↔ kernel, both peers running `<ko>` in netns `wgA`/`wgB`. Stages: `basic ports multiflow reorder dup roam rekey churn lifecycle integrity integrity6 integrity-reorder integrity-dup latency pps peers`. See the header for env options (`IT_*`, `DYNDBG`, `PCAP`, `DELAY`, `PEERS_N`, `PEERS_ACTIVE`, `PPS_STREAMS`, `TX_HOL_TIMEOUT_US`; `TX_STATS=1` prints `tx_stats` after each stage). |
 | `interop.sh <ko> <stage...>` | Kernel ↔ unmodified `wireguard-go`. Stages: `basic ports rebind reorder dup rekey churn`. |
 
 Both peers share the host's CPUs, so throughput numbers here are a lower bound and say little about a single real peer.
@@ -44,6 +44,7 @@ and puts `wgtest0` in netns `wgtest`; its UDP socket stays in the main namespace
 | `peer-local.sh keygen\|setup\|test\|iperf\|teardown` | Local side of the test tunnel. Run as root. |
 | `ab.sh <label>=<ko> ...` | iperf3 A/B of several local modules against the remote (`DIRS`, `REPS`, `T`, `P`, `EXTRA`). Normal user (uses `sudo -A`). |
 | `rx-profile.sh <ko> [streams...]` | Remote → local TCP (`iperf3 -R`) per stream count, with local NIC per-queue/softnet/softirq counters, mpstat, nstat and `ss` on both ends, local `perf record -a -g` (kept in `OUT`) and a remote perf summary. `T` ≥ 14, `PERF=` / `RPERF=` skip perf. Normal user. |
+| `flow-profile.sh <ko> [tcp tcp-r udp udp-r]` | Single-flow limit: one iperf3 stream each way (`-r`: remote → local), with `perf record -a` and mpstat on both ends. Splits samples into crypto, outer xmit/rx, WireGuard queueing, inner stack, locks, scheduling and idle, for all CPUs and the two busiest. Env `T`, `P`, `UDP_LEN`, `UDP_RATE`, `OUT`, `TOP`. Normal user. |
 | `timer-test.sh` | Keepalive / handshake-retry / persistent-keepalive timing, read from a capture of outer packets on `LOCAL_IFACE`. |
 | `pair-peer.sh keygen\|setup\|teardown` | Test link between two remote hosts (netns `wgpair`, `fd00:77::/64`), run on each over ssh. |
 | `iperf-summary.py <label>` | One-line summary of an `iperf3 --json` result on stdin. |

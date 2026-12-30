@@ -12,6 +12,7 @@
 #include "socket.h"
 
 #include <linux/ip.h>
+#include <linux/moduleparam.h>
 #include <linux/ipv6.h>
 #include <linux/slab.h>
 #include <linux/udp.h>
@@ -366,6 +367,19 @@ static bool counter_validate(struct noise_replay_counter *counter,
 
 #include "selftest/counter.c"
 
+static void wg_peer_rx_extra_port(struct wg_peer *peer)
+{
+	unsigned long now = jiffies;
+
+	if (READ_ONCE(peer->tx_single_port_seen) != now)
+		WRITE_ONCE(peer->tx_single_port_seen, now);
+	if (READ_ONCE(peer->tx_single_port))
+		return;
+	WRITE_ONCE(peer->tx_single_port, true);
+	net_dbg_ratelimited("%s: Peer %llu roams to our extra source ports; sending its data from the listen port only\n",
+			    peer->device->dev->name, peer->internal_id);
+}
+
 static void wg_packet_consume_data_done(struct wg_peer *peer,
 					struct wg_rx_shard *shard,
 					struct sk_buff *skb,
@@ -490,6 +504,11 @@ packet_processed:
  */
 #define WG_RX_SCAN_LOOKAHEAD 64
 
+static bool rx_unordered;
+module_param(rx_unordered, bool, 0644);
+MODULE_PARM_DESC(rx_unordered,
+		 "Experimental: deliver decrypted packets without waiting for earlier packets of their flow");
+
 /* The stock replay bitmap is exact in any validation order, so shards can
  * validate concurrently. A packet left more than a window behind by other
  * shards is rejected as too old, as it would be if it had arrived that late.
@@ -520,7 +539,7 @@ static unsigned int wg_packet_rx_dequeue_ready(struct wg_peer *peer,
 	struct sk_buff *skb;
 	struct noise_keypair *keypair = NULL;
 	enum packet_state state;
-	bool single_shard;
+	bool single_shard, unordered = READ_ONCE(rx_unordered);
 
 	if (!limit)
 		return 0;
@@ -546,6 +565,8 @@ retry:
 			break;
 		}
 		if (state == PACKET_STATE_UNCRYPTED) {
+			if (unordered)
+				continue;
 			for (i = 0; i < blocked_count; ++i) {
 				if (blocked_hashes[i] == PACKET_CB(skb)->rx_flow_hash)
 					break;
@@ -796,13 +817,8 @@ int wg_packet_rx_poll(struct napi_struct *napi, int budget)
 				goto next;
 			}
 			if (unlikely(udp_hdr(skb)->dest !=
-				     htons(READ_ONCE(peer->device->incoming_port)) &&
-				     !READ_ONCE(peer->tx_single_port))) {
-				WRITE_ONCE(peer->tx_single_port, true);
-				net_dbg_ratelimited("%s: Peer %llu roams to our extra source ports; sending its data from the listen port only\n",
-						    peer->device->dev->name,
-						    peer->internal_id);
-			}
+				     htons(READ_ONCE(peer->device->incoming_port))))
+				wg_peer_rx_extra_port(peer);
 
 			wg_reset_packet(skb, false);
 			wg_packet_consume_data_done(peer, shard, skb, &endpoint);

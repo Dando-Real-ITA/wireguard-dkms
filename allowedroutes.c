@@ -6,6 +6,11 @@
 #include "allowedroutes.h"
 #include "peer.h"
 
+#include <linux/icmp.h>
+#include <linux/icmpv6.h>
+#include <net/ip.h>
+#include <net/ipv6.h>
+
 static struct kmem_cache *allowedroute_cache;
 
 static bool valid_action(u8 action)
@@ -169,12 +174,72 @@ void wg_allowedroutes_remove_by_peer(struct allowedroutes *table,
 	}
 }
 
-bool wg_allowedroutes_check(struct wg_peer *peer, struct sk_buff *skb)
+/* Returns -1 when no rule matches, otherwise the first matching rule's
+ * decision (1 allow, 0 deny).
+ */
+static int allowedroutes_decide(struct wg_peer *peer, int family, const u8 *src,
+				const u8 *dst, u8 size)
 {
 	struct allowedroute *rule;
-	const u8 *src;
-	const u8 *dst;
-	int family;
+	int decision = -1;
+
+	rcu_read_lock_bh();
+	list_for_each_entry_rcu(rule, &peer->allowedroutes_list, peer_list) {
+		if (!allowedroute_match(rule, family, src, dst, size))
+			continue;
+		decision = rule->action == WG_ALLOWEDROUTE_ACTION_ALLOW;
+		break;
+	}
+	rcu_read_unlock_bh();
+	return decision;
+}
+
+/* For an ICMP or ICMPv6 error, finds the offset of the quoted packet's IP
+ * header. Routers along the inner path send these (Packet Too Big,
+ * Destination Unreachable, Time Exceeded, Parameter Problem) from their own
+ * address, which rules written for the workload's addresses do not cover.
+ */
+static int allowedroutes_icmp_error_quote(struct sk_buff *skb, int family)
+{
+	int offset = skb_network_offset(skb);
+	u8 type, *typep;
+
+	if (family == AF_INET) {
+		const struct iphdr *iph = ip_hdr(skb);
+
+		if (iph->protocol != IPPROTO_ICMP ||
+		    (iph->frag_off & htons(IP_OFFSET)) || iph->ihl < 5)
+			return -1;
+		offset += iph->ihl * 4;
+		typep = skb_header_pointer(skb, offset, sizeof(type), &type);
+		if (!typep || (*typep != ICMP_DEST_UNREACH &&
+			       *typep != ICMP_TIME_EXCEEDED &&
+			       *typep != ICMP_PARAMETERPROB))
+			return -1;
+	} else {
+		u8 nexthdr = ipv6_hdr(skb)->nexthdr;
+		__be16 frag_off;
+
+		offset = ipv6_skip_exthdr(skb, offset + sizeof(struct ipv6hdr),
+					  &nexthdr, &frag_off);
+		if (offset < 0 || nexthdr != IPPROTO_ICMPV6 || frag_off)
+			return -1;
+		typep = skb_header_pointer(skb, offset, sizeof(type), &type);
+		if (!typep || (*typep & ICMPV6_INFOMSG_MASK))
+			return -1;
+	}
+	/* Type, code, checksum and 4 bytes of type-specific data. */
+	return offset + 8;
+}
+
+bool wg_allowedroutes_check(struct wg_peer *peer, struct sk_buff *skb)
+{
+	union {
+		struct iphdr v4;
+		struct ipv6hdr v6;
+	} quoted_buf, *quoted;
+	const u8 *src, *dst, *qsrc, *qdst;
+	int family, decision, offset;
 	u8 size;
 
 	if (list_empty(&peer->allowedroutes_list))
@@ -193,15 +258,36 @@ bool wg_allowedroutes_check(struct wg_peer *peer, struct sk_buff *skb)
 		return false;
 	}
 
-	rcu_read_lock_bh();
-	list_for_each_entry_rcu(rule, &peer->allowedroutes_list, peer_list) {
-		if (!allowedroute_match(rule, family, src, dst, size))
-			continue;
-		rcu_read_unlock_bh();
-		return rule->action == WG_ALLOWEDROUTE_ACTION_ALLOW;
+	decision = allowedroutes_decide(peer, family, src, dst, size);
+	if (decision >= 0)
+		return decision;
+
+	/* No rule covers the error itself: accept it if it reports on a packet
+	 * we sent (quoted source is the error's destination) and the rules
+	 * would accept a reply within that packet's flow.
+	 */
+	offset = allowedroutes_icmp_error_quote(skb, family);
+	if (offset < 0)
+		return false;
+	quoted = skb_header_pointer(skb, offset, family == AF_INET ?
+				    sizeof(struct iphdr) : sizeof(struct ipv6hdr),
+				    &quoted_buf);
+	if (!quoted)
+		return false;
+	if (family == AF_INET) {
+		if (quoted->v4.version != 4)
+			return false;
+		qsrc = (const u8 *)&quoted->v4.saddr;
+		qdst = (const u8 *)&quoted->v4.daddr;
+	} else {
+		if (quoted->v6.version != 6)
+			return false;
+		qsrc = (const u8 *)&quoted->v6.saddr;
+		qdst = (const u8 *)&quoted->v6.daddr;
 	}
-	rcu_read_unlock_bh();
-	return false;
+	if (memcmp(qsrc, dst, size))
+		return false;
+	return allowedroutes_decide(peer, family, qdst, qsrc, size) == 1;
 }
 
 int wg_allowedroutes_read_rule(struct allowedroute *rule, u8 src[16], u8 *src_cidr,

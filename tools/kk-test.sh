@@ -2,11 +2,13 @@
 # Kernel <-> kernel functional matrix: both peers use the loaded module, each in its own netns over veth.
 # Usage: sudo kk-test.sh <path-to-wireguard.ko|intree> <stage...>
 # Stages: basic ports multiflow reorder dup roam rekey churn lifecycle (deletes and recreates A's wg0)
+#   latency (ping, netperf TCP_RR, 64 B UDP pps) pps (only the 64 B UDP pps runs; PPS_STREAMS, default "1 8") peers (idle peer memory/add/remove: PEERS_N; active peers: PEERS_ACTIVE)
 #         integrity integrity6 integrity-reorder integrity-dup: 8-stream TCP echo integrity test
 #         (build first: cd tools/integrity && go build -o wg-integrity)
 #         IT_BIN (tools/integrity/wg-integrity), IT_STREAMS (8), IT_DUR (150s for integrity/integrity6, crossing the 120 s rekey; 60s otherwise),
 #         IT_RING/IT_PREFILL (1G/100M; 32M/3.2M under netem, where TCP is slow and must still wrap the ring)
-# Env (or tools/site.conf): WG (stock wg tool).
+# Env (or tools/site.conf): WG (stock wg tool), TX_HOL_TIMEOUT_US (tx_hol_timeout_us module parameter),
+# BUSY_SPREAD_PCT (busy_spread_pct; 0 = queue depth only), RX_UNORDERED=1 (experimental rx_unordered), TX_STATS=1 (tx_stats_enable). With it, prints the module's cumulative tx_stats after each stage (TX shard bypass/hold counters and wait histogram).
 set -u
 KO=$1; shift
 TOOLS=$(cd "$(dirname "$0")" && pwd)
@@ -37,6 +39,10 @@ trap cleanup EXIT
 
 if [ "$KO" = intree ]; then modprobe wireguard; else
 	modprobe -a udp_tunnel ip6_udp_tunnel libcurve25519; insmod "$KO"; fi
+[ -n "${TX_HOL_TIMEOUT_US:-}" ] && echo "$TX_HOL_TIMEOUT_US" > /sys/module/wireguard/parameters/tx_hol_timeout_us
+[ "${TX_STATS:-0}" = 1 ] && echo Y > /sys/module/wireguard/parameters/tx_stats_enable
+[ -n "${BUSY_SPREAD_PCT:-}" ] && echo "$BUSY_SPREAD_PCT" > /sys/module/wireguard/parameters/busy_spread_pct
+[ "${RX_UNORDERED:-0}" = 1 ] && echo Y > /sys/module/wireguard/parameters/rx_unordered
 [ -n "${DYNDBG:-}" ] && echo 'module wireguard +p' > /sys/kernel/debug/dynamic_debug/control
 echo "module: $(cat /sys/module/wireguard/version) src_ports=$(cat /sys/module/wireguard/parameters/src_ports)"
 
@@ -113,6 +119,38 @@ run_integrity() { # <server addr> <dur> <ring> <prefill>
 	echo "   rx_dropped before: $d0 after: $(drops)"; nshow
 	echo "   handshakes: t0=$h0 t1=$(hs)"
 	[ $rc = 0 ] || fail "integrity test failed"
+}
+
+cores() { # <before-file>: busy CPUs (sum over all CPUs) since the snapshot
+	cpustat | paste -d' ' "$1" - | awk '{b += $5 - $2; t += $6 - $3} END {printf "%.2f", t ? NR * b / t : 0}'
+}
+kmem() { awk '/^(Slab|VmallocUsed|Percpu):/ {s += $2} END {print s}' /proc/meminfo; } # kB
+now() { date +%s.%N; }
+since() { awk -v a="$1" -v b="$(now)" 'BEGIN {printf "%.2f s", b - a}'; }
+rr() { # <connections>: netperf TCP_RR B->A, 10 s each, run in parallel
+	local i
+	for i in $(seq $1); do $B netperf -j -H 192.168.78.1 -t TCP_RR -l 10 -- -o THROUGHPUT,P50_LATENCY,P99_LATENCY >$D/rr$i 2>&1 & done
+	wait
+	tail -q -n 1 $D/rr* | awk -F, '{t += $1; p += $2; if ($3 > m) m = $3} END {printf "   %.0f transactions/s total, p50 %.0f us (mean of connections), worst p99 %.0f us\n", t, p / NR, m}'
+	rm -f $D/rr*
+}
+pps() { # <streams>: unpaced 64-byte UDP B->A, 10 s
+	$A pkill -x iperf3 2>/dev/null; sleep 0.3; $A iperf3 -s -D -1; sleep 0.5
+	cpustat >$D/cpu0
+	$B iperf3 -c 192.168.78.1 -u -b 0 -l 64 -P $1 -t 10 --json 2>&1 | python3 -c '
+import json, sys
+d = sys.stdin.read(); e = json.loads(d[d.index("{"):])["end"]
+s = e.get("sum_sent") or e["sum"]; r = e.get("sum_received") or e["sum"]
+print("   sent %.0f kpps, received %.0f kpps (lost %d)" % (s["packets"] / s["seconds"] / 1e3,
+      (r["packets"] - r["lost_packets"]) / r["seconds"] / 1e3, r["lost_packets"]), end="")'
+	echo ", $(cores $D/cpu0) CPUs busy"
+}
+peer_keys() { # <count>: private/public key pairs in $D/keys.priv and $D/keys.pub, generated once
+	local have=0 i
+	[ -f $D/keys.pub ] && have=$(wc -l <$D/keys.pub)
+	for i in $(seq $((have + 1)) $1); do
+		k=$($WG genkey); echo "$k" >>$D/keys.priv; echo "$k" | $WG pubkey >>$D/keys.pub
+	done
 }
 
 for stage in "$@"; do
@@ -227,7 +265,91 @@ integrity-dup)
 	echo "   netem B: $($B tc -s qdisc show dev vB | grep -o 'Sent.*')"; echo "   netem A: $($A tc -s qdisc show dev vA | grep -o 'Sent.*')"
 	$B tc qdisc del dev vB root; $A tc qdisc del dev vA root
 	;;
+latency)
+	$A netserver >/dev/null 2>&1; sleep 0.3
+	$B ping -c 2 -q 192.168.78.1 >/dev/null
+	echo "-- ping idle, 1000 x 2 ms"; $B ping -c 1000 -i 0.002 -q 192.168.78.1 | tail -1 | sed 's/^/   /'
+	echo "-- TCP_RR, 1 connection"; rr 1
+	echo "-- TCP_RR, 8 connections"; rr 8
+	echo "-- ping during 8-stream TCP B->A"
+	$A pkill -x iperf3 2>/dev/null; sleep 0.3; $A iperf3 -s -D -1; sleep 0.5
+	$B iperf3 -c 192.168.78.1 -P 8 -t 12 >$D/lat-iperf.log 2>&1 &
+	IP=$!; sleep 2
+	$B ping -c 500 -i 0.01 -q 192.168.78.1 | tail -1 | sed 's/^/   /'
+	wait $IP; grep -E "SUM.*receiver" $D/lat-iperf.log | sed 's/^/   /'
+	echo "-- UDP 64 B unpaced, 1 stream"; pps 1
+	echo "-- UDP 64 B unpaced, 8 streams"; pps 8
+	$A pkill -x netserver
+	;;
+pps)
+	for n in ${PPS_STREAMS:-1 8}; do echo "-- UDP 64 B unpaced, $n stream(s)"; pps $n; done
+	;;
+peers)
+	ifconf() { printf '[Interface]\nPrivateKey = %s\nListenPort = 51830\n' "$KA"; }
+	echo "-- idle peers on A's wg1 (no handshakes); kernel memory = Slab + VmallocUsed + Percpu, shared host so +-few MiB noise"
+	for n in ${PEERS_N:-1000 5000}; do
+		peer_keys $n
+		{ ifconf; head -n $n $D/keys.pub | awk '{printf "[Peer]\nPublicKey = %s\nAllowedIPs = fd7b::%x/128\nEndpoint = 10.98.0.2:%d\n", $1, NR, 40000 + NR % 20000}'; } >$D/wg1.conf
+		ifconf >$D/wg1-empty.conf
+		m0=$(kmem); $A ip link add wg1 type wireguard; sleep 1; m1=$(kmem)
+		t=$(now); $A $WG setconf wg1 $D/wg1.conf; ts=$(since $t); sleep 1; m2=$(kmem)
+		t=$(now); $A $WG setconf wg1 $D/wg1-empty.conf; tr=$(since $t)
+		$A $WG setconf wg1 $D/wg1.conf
+		t=$(now); $A ip link del wg1; td=$(since $t); sleep 2; m3=$(kmem)
+		echo "   $n peers: interface $(( (m1 - m0) / 1024 )) MiB, $(( (m2 - m1) / n )) KiB/peer; add $ts, remove all $tr," \
+			"delete interface with peers $td; after delete $(( (m3 - m0) / 1024 )) MiB vs. before"
+	done
+	M=${PEERS_ACTIVE:-32}; peer_keys $M
+	echo "-- $M active peers: A's wg1 <-> $M interfaces in B (one per peer, policy-routed by source address)"
+	addr() { printf 'fd7a::%x' $(($1 + 1)); }
+	# B's ports are kernel-picked: the local port range here can cover any fixed choice
+	for i in $(seq $M); do
+		sed -n "${i}p" $D/keys.priv >$D/kp
+		$B ip link add wgp$i type wireguard
+		$B $WG set wgp$i private-key $D/kp peer "$PA" endpoint 10.98.0.1:51830 allowed-ips fd7a::1/128
+		$B ip addr add $(addr $i)/128 dev wgp$i nodad; $B ip link set wgp$i up
+		$B ip -6 route add fd7a::1/128 dev wgp$i table $((100 + i)); $B ip -6 rule add from $(addr $i) table $((100 + i))
+	done
+	{ ifconf; for i in $(seq $M); do
+		printf '[Peer]\nPublicKey = %s\nAllowedIPs = %s/128\nEndpoint = 10.98.0.2:%d\n' \
+			"$(sed -n "${i}p" $D/keys.pub)" $(addr $i) $($B $WG show wgp$i listen-port)
+	done; } >$D/wg1.conf
+	$A ip link add wg1 type wireguard; $A $WG setconf wg1 $D/wg1.conf
+	$A ip addr add fd7a::1/64 dev wg1 nodad; $A ip link set wg1 up
+	rm -f $D/kp; sleep 1; m1=$(kmem); t=$(now)
+	for i in $(seq $M); do $A ping -6 -c 1 -w 5 -q $(addr $i) >/dev/null & done; wait
+	hs1=$($A $WG show wg1 latest-handshakes | awk '$2 > 0' | wc -l); sleep 1
+	echo "   first ping to all peers (handshakes): $(since $t), $hs1/$M handshakes; memory $(( ($(kmem) - m1) / M )) KiB per peer (both ends)"
+	[ "$hs1" = "$M" ] || fail "missing handshakes"
+	for i in $(seq $M); do $A ping -6 -c 50 -i 0.02 -q $(addr $i) >$D/pp$i 2>&1 & done; wait
+	cat $D/pp* | awk -F'[/ ]' '/received/ {r += $4; s += $1} /^rtt/ {a += $8; n++; if ($9 > m) m = $9}
+		END {printf "   ping all peers in parallel: %d/%d replies, mean avg %.3f ms, worst max %.3f ms\n", r, s, a / n, m}'
+	rm -f $D/pp*
+	for dir in "" -R; do
+		for i in $(seq $M); do $B iperf3 -s -D -1 -p $((5300 + i)) -B $(addr $i); done; sleep 1
+		cpustat >$D/cpu0
+		for i in $(seq $M); do $A iperf3 -6 -c $(addr $i) -p $((5300 + i)) -t 10 --connect-timeout 3000 $dir --json >$D/pi$i.json 2>&1 & done; wait
+		c=$(cores $D/cpu0)
+		python3 - $D/pi*.json <<'EOF'
+import json, sys
+bps, retr, bad = [], 0, 0
+for f in sys.argv[1:]:
+	try:
+		e = json.load(open(f))["end"]
+		bps.append(e["sum_received"]["bits_per_second"] / 1e9); retr += e["sum_sent"].get("retransmits", 0)
+	except Exception:
+		bad += 1
+print("   %d TCP streams, one per peer: %.2f Gbit/s total, per peer min/max %.2f/%.2f, retransmits %d, failed %d"
+      % (len(bps) + bad, sum(bps), min(bps or [0]), max(bps or [0]), retr, bad), end="")
+EOF
+		echo " ($([ -n "$dir" ] && echo "B->A" || echo "A->B")), $c CPUs busy"
+		rm -f $D/pi*.json
+	done
+	for i in $(seq $M); do $B ip -6 rule del from $(addr $i) table $((100 + i)); $B ip link del wgp$i; done
+	$A ip link del wg1
+	;;
 esac
+[ "${TX_STATS:-0}" = 1 ] && echo "   tx_stats: $(cat /sys/module/wireguard/parameters/tx_stats)"
 done
 echo "=== kernel warnings since load:"
 dmesg | tail -n +$((DM0+1)) | grep -iE "BUG|WARNING|Oops|use-after|refcount|kfree|vfree|lockdep|circular|wireguard.*(error|fail)" || echo none

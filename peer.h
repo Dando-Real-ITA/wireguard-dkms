@@ -38,13 +38,20 @@ struct wg_rx_shard {
 struct wg_tx_shard {
 	struct wg_peer *peer;
 	struct prev_queue queue;
+	/* Flow masks of the jobs enqueued since the worker last found the
+	 * queue empty: a hint for whether looking past the head can help.
+	 */
+	u32 flows_seen;
 	struct work_struct work;
-	unsigned int cpu;
+	/* CPU of the in-order send worker: spread over shards and peers at
+	 * creation, moved off it while it is saturated; a lockless hint.
+	 */
+	int cpu;
 	/* Encrypt CPU cursor for this shard's jobs; a lockless hint. */
 	int crypt_cpu;
 	unsigned int crypt_batch;
-	/* U64_MAX when idle; otherwise oldest sequence queued or being sent. */
-	atomic64_t tx_seq_oldest;
+	/* Orders splice, nonce reservation and queue insertion for this shard. */
+	spinlock_t send_lock;
 	struct u64_stats_sync tx_bytes_syncp;
 	u64_stats_t tx_bytes;
 };
@@ -80,13 +87,13 @@ struct wg_timer_stamps {
 	unsigned long tx, rx, data_tx, data_rx, traversal;
 };
 
+#define WG_TX_SINGLE_PORT_RETRY 600
+
 struct wg_peer {
 	struct wg_device *device;
 	struct wg_tx_shard *tx_shards;
 	unsigned int tx_shard_count;
 	atomic_t tx_queue_count;
-	spinlock_t tx_seq_lock;
-	u64 tx_seq_next;
 	struct wg_rx_shard rx_shard0;
 	struct wg_rx_shard *rx_shards_extra;
 	unsigned int rx_shard_count;
@@ -111,8 +118,13 @@ struct wg_peer {
 	/* Set once the peer sends data to one of our extra source ports, as
 	 * stock WireGuard does after roaming to them. Spraying such a peer's
 	 * single stream over our ports would reorder it, so use only port 0.
+	 * Cleared when userspace sets the endpoint, or at a new session once no
+	 * such data arrived for WG_TX_SINGLE_PORT_RETRY seconds (jiffies of the
+	 * latest one in tx_single_port_seen), so a transient rewrite of our
+	 * port does not disable multi-port sending for the peer's lifetime.
 	 */
 	bool tx_single_port;
+	unsigned long tx_single_port_seen;
 	spinlock_t endpoint_lock;
 	struct noise_handshake handshake;
 	atomic64_t last_sent_handshake;

@@ -12,6 +12,9 @@
 #include "cookie.h"
 
 #include <linux/uio.h>
+#include <linux/moduleparam.h>
+#include <linux/sched/clock.h>
+#include <linux/sysfs.h>
 #include <linux/inetdevice.h>
 #include <linux/init.h>
 #include <linux/socket.h>
@@ -19,109 +22,36 @@
 #include <net/udp.h>
 #include <net/sock.h>
 
-static u64 wg_peer_tx_seq_oldest(struct wg_peer *peer)
-{
-	u64 oldest = peer->tx_seq_next;
-	unsigned int i;
-
-	for (i = 0; i < peer->tx_shard_count; ++i) {
-		struct wg_tx_shard *shard = &peer->tx_shards[i];
-		u64 shard_oldest = atomic64_read(&shard->tx_seq_oldest);
-
-		if (shard_oldest < oldest)
-			oldest = shard_oldest;
-	}
-	return oldest;
-}
-
-static bool wg_peer_tx_seq_can_assign(struct wg_peer *peer, unsigned int packets)
-{
-	u64 outstanding = peer->tx_seq_next - wg_peer_tx_seq_oldest(peer);
-
-	/* Keep completed fast-shard packets in the distance until the oldest
-	 * pending shard advances.
-	 */
-	return outstanding <= MAX_INFLIGHT_PACKETS &&
-	       packets <= MAX_INFLIGHT_PACKETS - outstanding;
-}
-
+/* Shards reserve nonce ranges concurrently; a cmpxchg keeps the counter from
+ * passing REJECT_AFTER_MESSAGES, which rekey checks read atomically.
+ */
 static bool wg_packet_reserve_nonces(atomic64_t *counter, unsigned int packets,
 				      u64 *first)
 {
-	u64 next = atomic64_read(counter);
+	s64 next = atomic64_read(counter);
 
-	if (unlikely(next >= REJECT_AFTER_MESSAGES ||
-		     packets > REJECT_AFTER_MESSAGES - next))
-		return false;
-	/* TX sequence locking serializes writers; rekey checks read atomically. */
-	atomic64_set(counter, next + packets);
+	do {
+		if (unlikely((u64)next >= REJECT_AFTER_MESSAGES ||
+			     packets > REJECT_AFTER_MESSAGES - (u64)next))
+			return false;
+	} while (!atomic64_try_cmpxchg(counter, &next, next + packets));
 	*first = next;
 	return true;
 }
 
-static void wg_packet_tx_sequence_complete(struct wg_tx_shard *shard)
+/* A packet whose nonce trails the newest reserved nonce by more than this
+ * would fall out of the receiver's replay window, e.g. after its shard's CPU
+ * stalled while other shards kept sending. Drop it instead of sending.
+ */
+static inline bool wg_packet_nonce_is_stale(u64 nonce, u64 sending_counter)
 {
-	struct wg_peer *peer = shard->peer;
-	struct sk_buff *next;
-
-	next = wg_prev_queue_peek(&shard->queue);
-	if (next) {
-		atomic64_set(&shard->tx_seq_oldest, PACKET_CB(next)->tx_seq);
-		return;
-	}
-
-	spin_lock_bh(&peer->tx_seq_lock);
-	next = wg_prev_queue_peek(&shard->queue);
-	atomic64_set(&shard->tx_seq_oldest,
-		     next ? PACKET_CB(next)->tx_seq : U64_MAX);
-	spin_unlock_bh(&peer->tx_seq_lock);
+	return sending_counter > nonce &&
+	       sending_counter - nonce > MAX_INFLIGHT_PACKETS;
 }
 
 #ifdef DEBUG
 static bool __init wg_packet_staged_queue_selftest(void);
-
-static bool __init wg_packet_tx_sequence_completion_selftest(void)
-{
-	struct wg_peer *peer = kzalloc(sizeof(*peer), GFP_KERNEL);
-	struct wg_tx_shard *shard = kzalloc(sizeof(*shard), GFP_KERNEL);
-	struct sk_buff *skb = NULL;
-	bool success = false;
-
-	if (!peer || !shard)
-		goto done;
-	shard->peer = peer;
-	spin_lock_init(&peer->tx_seq_lock);
-	wg_prev_queue_init(&shard->queue);
-	atomic64_set(&shard->tx_seq_oldest, U64_MAX);
-	skb = alloc_skb(0, GFP_KERNEL);
-	if (!skb)
-		goto done;
-
-	PACKET_CB(skb)->tx_seq = 42;
-	if (!wg_prev_queue_enqueue(&shard->queue, skb, 1))
-		goto out;
-	wg_packet_tx_sequence_complete(shard);
-	if (atomic64_read(&shard->tx_seq_oldest) != 42)
-		goto out_drop;
-
-	wg_prev_queue_drop_peeked(&shard->queue);
-	kfree_skb(skb);
-	skb = NULL;
-	wg_packet_tx_sequence_complete(shard);
-	success = atomic64_read(&shard->tx_seq_oldest) == U64_MAX;
-	goto done;
-
-out_drop:
-	wg_prev_queue_drop_peeked(&shard->queue);
-out:
-	kfree_skb(skb);
-done:
-	kfree(shard);
-	kfree(peer);
-	if (!success)
-		pr_err("TX sequence completion self-test: FAIL\n");
-	return success;
-}
+static bool __init wg_packet_tx_order_selftest(void);
 
 static bool __init wg_packet_tx_nonce_selftest(void)
 {
@@ -133,7 +63,8 @@ static bool __init wg_packet_tx_nonce_selftest(void)
 	    !wg_packet_reserve_nonces(&counter, 2, &first) &&
 	    wg_packet_reserve_nonces(&counter, 1, &first) &&
 	    first == REJECT_AFTER_MESSAGES - 1 &&
-	    !wg_packet_reserve_nonces(&counter, 1, &first))
+	    !wg_packet_reserve_nonces(&counter, 1, &first) &&
+	    atomic64_read(&counter) == REJECT_AFTER_MESSAGES)
 		return true;
 	pr_err("TX nonce reservation self-test: FAIL\n");
 	return false;
@@ -141,34 +72,16 @@ static bool __init wg_packet_tx_nonce_selftest(void)
 
 bool __init wg_packet_tx_sequence_selftest(void)
 {
-	struct wg_tx_shard shards[2] = { };
-	struct wg_peer *peer;
-
-	peer = kzalloc(sizeof(*peer), GFP_KERNEL);
-	if (!peer) {
-		pr_err("TX counter-distance self-test allocation: FAIL\n");
+	if (wg_packet_nonce_is_stale(0, MAX_INFLIGHT_PACKETS) ||
+	    !wg_packet_nonce_is_stale(0, MAX_INFLIGHT_PACKETS + 1) ||
+	    wg_packet_nonce_is_stale(10, 5) ||
+	    wg_packet_nonce_is_stale(1000, 1001)) {
+		pr_err("TX stale nonce self-test: FAIL\n");
 		return false;
 	}
-	peer->tx_shards = shards;
-	peer->tx_shard_count = ARRAY_SIZE(shards);
-	peer->tx_seq_next = MAX_INFLIGHT_PACKETS - 1;
-	atomic64_set(&shards[0].tx_seq_oldest, 0);
-	atomic64_set(&shards[1].tx_seq_oldest, 100);
-	if (!wg_peer_tx_seq_can_assign(peer, 1) ||
-	    wg_peer_tx_seq_can_assign(peer, 2))
-		goto fail;
-
-	atomic64_set(&shards[0].tx_seq_oldest, U64_MAX);
-	if (!wg_peer_tx_seq_can_assign(peer, 2))
-		goto fail;
-	kfree(peer);
-	return wg_packet_tx_sequence_completion_selftest() &&
-	       wg_packet_tx_nonce_selftest() &&
-	       wg_packet_staged_queue_selftest();
-fail:
-	kfree(peer);
-	pr_err("TX counter-distance self-test: FAIL\n");
-	return false;
+	return wg_packet_tx_nonce_selftest() &&
+	       wg_packet_staged_queue_selftest() &&
+	       wg_packet_tx_order_selftest();
 }
 #endif
 
@@ -408,13 +321,24 @@ static void wg_packet_create_data_done(struct wg_tx_shard *shard,
 				       struct sk_buff *first)
 {
 	struct wg_peer *peer = shard->peer;
+	u64 sending_counter =
+		atomic64_read(&PACKET_CB(first)->keypair->sending_counter);
 	struct sk_buff *skb, *next;
+	unsigned int stale = 0;
 	bool is_keepalive, data_sent = false;
 
 	wg_timers_any_authenticated_packet_traversal(peer);
 	wg_timers_any_authenticated_packet_sent(peer);
 	skb_list_walk_safe(first, skb, next) {
 		unsigned int skb_len = skb->len;
+
+		if (unlikely(wg_packet_nonce_is_stale(PACKET_CB(skb)->nonce,
+						      sending_counter))) {
+			skb_mark_not_on_list(skb);
+			kfree_skb(skb);
+			++stale;
+			continue;
+		}
 		is_keepalive = skb->len == message_data_len(0);
 		if (likely(!wg_socket_send_skb_to_peer(peer, skb,
 				PACKET_CB(skb)->ds, !is_keepalive))) {
@@ -426,40 +350,310 @@ static void wg_packet_create_data_done(struct wg_tx_shard *shard,
 		}
 	}
 
+	if (unlikely(stale))
+		DEV_STATS_ADD(peer->device->dev, tx_dropped, stale);
 	if (likely(data_sent))
 		wg_timers_data_sent(peer);
 
 	keep_key_fresh(peer);
 }
 
+/* How many jobs the TX worker looks at behind a head that is still being
+ * encrypted; jobs stay counted in tx_queue_count until sent.
+ */
+#define WG_TX_SCAN_LOOKAHEAD 64
+#define WG_TX_FLAG_HELD BIT(0)
+#define WG_TX_WAIT_BUCKETS 21
+
+static unsigned int tx_hol_timeout_us;
+module_param(tx_hol_timeout_us, uint, 0644);
+MODULE_PARM_DESC(tx_hol_timeout_us,
+		 "Experimental, breaks per-flow order: send a flow's later encrypted packets ahead of one still being encrypted after this many microseconds, in whole jiffies; below one jiffy sends in encryption-completion order (0: keep per-flow order)");
+
+enum {
+	WG_TX_STAT_JOBS,
+	WG_TX_STAT_BYPASSED,
+	WG_TX_STAT_HELD,
+	WG_TX_STAT_SKIPPED,
+	WG_TX_STAT_WAIT,
+	WG_TX_STAT_COUNT = WG_TX_STAT_WAIT + WG_TX_WAIT_BUCKETS
+};
+
+static bool tx_stats_enable;
+module_param(tx_stats_enable, bool, 0644);
+MODULE_PARM_DESC(tx_stats_enable,
+		 "Count TX shard jobs and their enqueue-to-send wait in tx_stats");
+
+static DEFINE_PER_CPU(u64 [WG_TX_STAT_COUNT], wg_tx_stats);
+
+static int wg_tx_stats_get(char *buffer, const struct kernel_param *kp)
+{
+	u64 sum[WG_TX_STAT_COUNT] = { 0 };
+	unsigned int i;
+	int cpu, len;
+
+	for_each_possible_cpu(cpu) {
+		for (i = 0; i < WG_TX_STAT_COUNT; ++i)
+			sum[i] += READ_ONCE(per_cpu(wg_tx_stats, cpu)[i]);
+	}
+	len = sysfs_emit(buffer, "jobs %llu bypassed %llu held %llu skipped %llu wait_us_log2",
+			 sum[WG_TX_STAT_JOBS], sum[WG_TX_STAT_BYPASSED],
+			 sum[WG_TX_STAT_HELD], sum[WG_TX_STAT_SKIPPED]);
+	for (i = 0; i < WG_TX_WAIT_BUCKETS; ++i)
+		len += sysfs_emit_at(buffer, len, " %llu",
+				     sum[WG_TX_STAT_WAIT + i]);
+	len += sysfs_emit_at(buffer, len, "\n");
+	return len;
+}
+
+static const struct kernel_param_ops wg_tx_stats_ops = {
+	.get = wg_tx_stats_get,
+};
+module_param_cb(tx_stats, &wg_tx_stats_ops, NULL, 0444);
+MODULE_PARM_DESC(tx_stats,
+		 "TX shard jobs, cross-flow bypasses, jobs held for an earlier job of their flow, timeout skips, and enqueue-to-send wait histogram (bucket i: < 2^i us)");
+
+/* Jobs are stamped with jiffies, which costs nothing, for the HOL timeout.
+ * The wait histogram wants microseconds, and local_clock() can be a costly
+ * paravirt call, so that stamp is only taken with tx_stats_enable, and the
+ * worker refreshes its clock at most once per jiffy rather than per job:
+ * waits below a jiffy are approximate.
+ */
+struct wg_tx_clock {
+	unsigned long jiffies;
+	u32 us;
+};
+
+static inline u32 wg_tx_clock_us(void)
+{
+	return (u32)(local_clock() >> 10) ?: 1;
+}
+
+static inline void wg_tx_clock_refresh(struct wg_tx_clock *clock, bool force)
+{
+	unsigned long now = jiffies;
+
+	if (!force && now == clock->jiffies)
+		return;
+	clock->jiffies = now;
+	clock->us = READ_ONCE(tx_stats_enable) ? wg_tx_clock_us() : 0;
+}
+
+static inline u32 wg_tx_waited_us(const struct sk_buff *skb,
+				  const struct wg_tx_clock *clock)
+{
+	u32 enqueued = PACKET_CB(skb)->tx_enqueued_us;
+
+	return enqueued && clock->us ? clock->us - enqueued : 0;
+}
+
+/* Whether a job still encrypting has waited timeout_j jiffies or more. */
+static inline bool wg_tx_past_timeout(const struct sk_buff *skb,
+				      const struct wg_tx_clock *clock,
+				      unsigned int timeout_us, u32 timeout_j)
+{
+	return timeout_us &&
+	       (u32)clock->jiffies - PACKET_CB(skb)->tx_enqueued_j >= timeout_j;
+}
+
+static inline u32 wg_tx_flow_mask(const struct sk_buff *skb)
+{
+	return 1U << (skb->hash >> 27);
+}
+
+enum wg_tx_decision { WG_TX_SEND, WG_TX_HOLD, WG_TX_SKIP };
+
+/* Decides one pending job in queue order. blocked and expired accumulate the
+ * flow masks of earlier unsent jobs: held ones, and ones still encrypting past
+ * the timeout, which no longer hold back their flows.
+ */
+static enum wg_tx_decision wg_tx_job_decide(enum packet_state state, u32 mask,
+					    bool past_timeout,
+					    u32 *blocked, u32 *expired)
+{
+	if (state == PACKET_STATE_UNCRYPTED) {
+		if (past_timeout)
+			*expired |= mask;
+		else
+			*blocked |= mask;
+		return WG_TX_HOLD;
+	}
+	if (state != PACKET_STATE_CRYPTED)
+		return WG_TX_SEND;
+	if (mask & *blocked) {
+		*blocked |= mask;
+		return WG_TX_HOLD;
+	}
+	return mask & *expired ? WG_TX_SKIP : WG_TX_SEND;
+}
+
+#ifdef DEBUG
+static bool __init wg_packet_tx_order_selftest(void)
+{
+	static const struct {
+		u8 state, expect;
+		u32 mask;
+		bool past_timeout;
+	} steps[] __initconst = {
+		/* Strict per-flow order: A (flow 1) still encrypting. */
+		{ PACKET_STATE_UNCRYPTED, WG_TX_HOLD, 1, false },
+		{ PACKET_STATE_CRYPTED, WG_TX_SEND, 2, false },
+		{ PACKET_STATE_CRYPTED, WG_TX_HOLD, 1, false },
+		{ PACKET_STATE_CRYPTED, WG_TX_HOLD, 1 | 4, false },
+		{ PACKET_STATE_CRYPTED, WG_TX_HOLD, 4, false },
+		{ PACKET_STATE_CRYPTED, WG_TX_SEND, 8, false },
+		{ PACKET_STATE_DEAD, WG_TX_SEND, 1, false },
+		/* Timeout: A past it stops holding flow 1; F (flow 2) is not. */
+		{ 0xff, 0, 0, false },
+		{ PACKET_STATE_UNCRYPTED, WG_TX_HOLD, 1, true },
+		{ PACKET_STATE_CRYPTED, WG_TX_SKIP, 1, false },
+		{ PACKET_STATE_UNCRYPTED, WG_TX_HOLD, 2, false },
+		{ PACKET_STATE_CRYPTED, WG_TX_HOLD, 2, false },
+		{ PACKET_STATE_CRYPTED, WG_TX_SKIP, 1 | 8, false },
+		/* A held job holds back all its flows, expired ones too. */
+		{ PACKET_STATE_CRYPTED, WG_TX_HOLD, 1 | 2, false },
+		{ PACKET_STATE_CRYPTED, WG_TX_HOLD, 1, false },
+		{ PACKET_STATE_CRYPTED, WG_TX_SEND, 8, false },
+	};
+	u32 blocked = 0, expired = 0;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(steps); ++i) {
+		if (steps[i].state == 0xff) {
+			blocked = expired = 0;
+			continue;
+		}
+		if (wg_tx_job_decide(steps[i].state, steps[i].mask,
+				     steps[i].past_timeout,
+				     &blocked, &expired) != steps[i].expect) {
+			pr_err("TX per-flow order self-test %u: FAIL\n", i + 1);
+			return false;
+		}
+	}
+	return true;
+}
+#endif
+
+static void wg_packet_tx_job_done(struct wg_tx_shard *shard,
+				  struct sk_buff *first, enum packet_state state)
+{
+	struct wg_peer *peer = shard->peer;
+	struct noise_keypair *keypair = PACKET_CB(first)->keypair;
+
+	wg_prev_queue_uncount(&shard->queue, first);
+	if (likely(state == PACKET_STATE_CRYPTED))
+		wg_packet_create_data_done(shard, first);
+	else {
+		DEV_STATS_ADD(peer->device->dev, tx_dropped,
+			      PACKET_CB(first)->queued);
+		kfree_skb_list(first);
+	}
+
+	wg_noise_keypair_put(keypair, false);
+	wg_peer_put(peer);
+}
+
+static void wg_packet_tx_send_job(struct wg_tx_shard *shard,
+				  struct sk_buff *skb, enum packet_state state,
+				  const struct wg_tx_clock *clock, unsigned int stat)
+{
+	if (READ_ONCE(tx_stats_enable)) {
+		if (stat)
+			this_cpu_inc(wg_tx_stats[stat]);
+		this_cpu_inc(wg_tx_stats[WG_TX_STAT_JOBS]);
+		this_cpu_inc(wg_tx_stats[WG_TX_STAT_WAIT +
+			min_t(unsigned int, fls(wg_tx_waited_us(skb, clock)),
+			      WG_TX_WAIT_BUCKETS - 1)]);
+	}
+	wg_packet_tx_job_done(shard, skb, state);
+}
+
+/* Called with the head still encrypting. Walks the queue behind it and sends
+ * the finished jobs whose flows no earlier unsent job shares, leaving the
+ * others in place. Returns whether it sent anything.
+ */
+static bool wg_packet_tx_lookahead(struct wg_tx_shard *shard,
+				   struct sk_buff *head,
+				   const struct wg_tx_clock *clock)
+{
+	unsigned int timeout = READ_ONCE(tx_hol_timeout_us);
+	u32 timeout_j = timeout / jiffies_to_usecs(1), blocked = 0, expired = 0;
+	struct prev_queue_cursor cur;
+	enum packet_state state;
+	unsigned int scanned = 0;
+	bool sent = false;
+
+	wg_tx_job_decide(PACKET_STATE_UNCRYPTED, PACKET_CB(head)->tx_flow_mask,
+			 wg_tx_past_timeout(head, clock, timeout, timeout_j),
+			 &blocked, &expired);
+	/* Nothing can pass a head that holds back every flow seen. */
+	if (!(READ_ONCE(shard->flows_seen) & ~blocked))
+		return false;
+
+	for (wg_prev_queue_cursor_init(&shard->queue, &cur);
+	     cur.entry && scanned < WG_TX_SCAN_LOOKAHEAD; ++scanned) {
+		struct sk_buff *skb = cur.entry;
+
+		state = atomic_read_acquire(&PACKET_CB(skb)->state);
+		switch (wg_tx_job_decide(state, PACKET_CB(skb)->tx_flow_mask,
+					 wg_tx_past_timeout(skb, clock, timeout, timeout_j),
+					 &blocked, &expired)) {
+		case WG_TX_HOLD:
+			if (state == PACKET_STATE_CRYPTED &&
+			    !(PACKET_CB(skb)->tx_flags & WG_TX_FLAG_HELD)) {
+				PACKET_CB(skb)->tx_flags |= WG_TX_FLAG_HELD;
+				if (READ_ONCE(tx_stats_enable))
+					this_cpu_inc(wg_tx_stats[WG_TX_STAT_HELD]);
+			}
+			wg_prev_queue_cursor_advance(&shard->queue, &cur);
+			continue;
+		case WG_TX_SKIP:
+			wg_prev_queue_cursor_unlink(&shard->queue, &cur);
+			wg_packet_tx_send_job(shard, skb, state, clock,
+					      WG_TX_STAT_SKIPPED);
+			break;
+		case WG_TX_SEND:
+			wg_prev_queue_cursor_unlink(&shard->queue, &cur);
+			wg_packet_tx_send_job(shard, skb, state, clock,
+					      state == PACKET_STATE_CRYPTED ?
+					      WG_TX_STAT_BYPASSED : 0);
+			break;
+		}
+		sent = true;
+	}
+	return sent;
+}
+
+/* Jobs of a shard are sent in queue order per inner flow only: while the head
+ * is still being encrypted, a finished job behind it goes out when no earlier
+ * unsent job shares a bit of its flow mask, so the head holds back its own
+ * flows but not the others. The experimental tx_hol_timeout_us gives up
+ * per-flow order: a job encrypting for longer than that stops holding back
+ * its flows; their later jobs go out first and it follows when done.
+ */
 void wg_packet_tx_worker(struct work_struct *work)
 {
 	struct wg_tx_shard *shard = container_of(work, struct wg_tx_shard, work);
-	struct wg_peer *peer = shard->peer;
-	struct noise_keypair *keypair;
 	enum packet_state state;
+	struct wg_tx_clock clock;
 	struct sk_buff *first;
+	bool force = true;
 
-	while ((first = wg_prev_queue_peek(&shard->queue)) != NULL &&
-	       (state = atomic_read_acquire(&PACKET_CB(first)->state)) !=
-		       PACKET_STATE_UNCRYPTED) {
-		wg_prev_queue_drop_peeked(&shard->queue);
-		keypair = PACKET_CB(first)->keypair;
-
-		if (likely(state == PACKET_STATE_CRYPTED))
-			wg_packet_create_data_done(shard, first);
-		else {
-			DEV_STATS_ADD(peer->device->dev, tx_dropped,
-				      PACKET_CB(first)->queued);
-			kfree_skb_list(first);
+	while ((first = wg_prev_queue_peek(&shard->queue)) != NULL) {
+		wg_tx_clock_refresh(&clock, force);
+		force = false;
+		state = atomic_read_acquire(&PACKET_CB(first)->state);
+		if (state == PACKET_STATE_UNCRYPTED) {
+			if (!wg_packet_tx_lookahead(shard, first, &clock))
+				return;
+		} else {
+			wg_prev_queue_drop_peeked(&shard->queue);
+			wg_packet_tx_send_job(shard, first, state, &clock, 0);
 		}
-
-		wg_packet_tx_sequence_complete(shard);
-		wg_noise_keypair_put(keypair, false);
-		wg_peer_put(peer);
 		if (need_resched())
 			cond_resched();
 	}
+	WRITE_ONCE(shard->flows_seen, 0);
 }
 
 void wg_packet_encrypt_worker(struct work_struct *work)
@@ -490,7 +684,7 @@ void wg_packet_encrypt_worker(struct work_struct *work)
 	}
 }
 
-/* Called under peer->tx_seq_lock and rcu_read_lock_bh(). On success, the
+/* Called under the shard's send_lock and rcu_read_lock_bh(). On success, the
  * caller must pass first to wg_packet_create_data_crypt() in the same RCU-BH
  * section once it has dropped the lock.
  */
@@ -500,9 +694,19 @@ static bool wg_packet_create_data(struct wg_peer *peer, struct sk_buff *first)
 	struct wg_tx_shard *shard = &peer->tx_shards[PACKET_CB(first)->tx_shard];
 	struct sk_buff *skb, *next;
 	unsigned int packets = 0;
+	u32 mask = 0, seen;
 
-	skb_list_walk_safe(first, skb, next)
+	skb_list_walk_safe(first, skb, next) {
+		mask |= wg_tx_flow_mask(skb);
 		++packets;
+	}
+	PACKET_CB(first)->tx_flow_mask = mask;
+	PACKET_CB(first)->tx_flags = 0;
+	PACKET_CB(first)->tx_enqueued_j = (u32)jiffies;
+	PACKET_CB(first)->tx_enqueued_us = READ_ONCE(tx_stats_enable) ? wg_tx_clock_us() : 0;
+	seen = READ_ONCE(shard->flows_seen);
+	if ((seen | mask) != seen)
+		WRITE_ONCE(shard->flows_seen, seen | mask);
 
 	if (likely(!READ_ONCE(peer->is_dead))) {
 		if (likely(wg_queue_enqueue_tx_shard(shard, first, packets)))
@@ -655,25 +859,23 @@ out:
 }
 #endif
 
+/* Staged queue i holds only packets hashed to TX shard i (see wg_xmit()), so
+ * one shard's send_lock orders splice, nonce reservation and shard enqueue:
+ * each flow keeps its order and its nonces stay ascending in the shard FIFO,
+ * while different shards never contend.
+ */
 static void wg_packet_send_staged_packets_shard(struct wg_peer *peer,
 						 unsigned int shard_index)
 {
-	struct noise_keypair *keypair;
-	struct sk_buff_head packets;
+	struct wg_tx_shard *shard = &peer->tx_shards[shard_index];
 	struct sk_buff_head *staged_queue = &peer->staged_packet_queues[shard_index];
-	struct sk_buff *skb;
-	struct sk_buff *shard_heads[WG_TX_MAX_SHARDS] = { };
-	struct sk_buff *shard_tails[WG_TX_MAX_SHARDS] = { };
-	unsigned int shard_packets[WG_TX_MAX_SHARDS] = { };
-	unsigned int packet_shard_index, i, packet_count;
+	struct noise_keypair *keypair, *job_keypair;
+	struct sk_buff *skb, *first = NULL, *tail = NULL;
+	struct sk_buff_head packets;
+	unsigned int packet_count;
 	u64 nonce;
 
-	/* Steal the current queue into our local one. */
-	__skb_queue_head_init(&packets);
-	spin_lock_bh(&staged_queue->lock);
-	skb_queue_splice_init(staged_queue, &packets);
-	spin_unlock_bh(&staged_queue->lock);
-	if (unlikely(skb_queue_empty(&packets)))
+	if (skb_queue_empty_lockless(staged_queue))
 		return;
 
 	/* First we make sure we have a valid reference to a valid key. */
@@ -681,41 +883,34 @@ static void wg_packet_send_staged_packets_shard(struct wg_peer *peer,
 	keypair = wg_noise_keypair_get(
 		rcu_dereference_bh(peer->keypairs.current_keypair));
 	rcu_read_unlock_bh();
-	if (unlikely(!keypair))
-		goto out_nokey;
-	if (unlikely(!READ_ONCE(keypair->sending.is_valid)))
+
+	__skb_queue_head_init(&packets);
+	/* Covers both TX enqueue steps, so peer removal (is_dead, then
+	 * synchronize_net()) cannot flush the crypt workers between them.
+	 */
+	rcu_read_lock_bh();
+	spin_lock(&shard->send_lock);
+	spin_lock(&staged_queue->lock);
+	skb_queue_splice_init(staged_queue, &packets);
+	spin_unlock(&staged_queue->lock);
+	if (unlikely(skb_queue_empty(&packets))) {
+		spin_unlock(&shard->send_lock);
+		rcu_read_unlock_bh();
+		wg_noise_keypair_put(keypair, false);
+		return;
+	}
+
+	if (unlikely(!keypair || !READ_ONCE(keypair->sending.is_valid)))
 		goto out_nokey;
 	if (unlikely(wg_birthdate_has_expired(keypair->sending.birthdate,
 					      REJECT_AFTER_TIME))) {
 		WRITE_ONCE(keypair->sending.is_valid, false);
 		goto out_nokey;
 	}
-
 	packet_count = skb_queue_len(&packets);
-	/* Covers both TX enqueue steps, so peer removal (is_dead, then
-	 * synchronize_net()) cannot flush the crypt workers between them.
-	 */
-	rcu_read_lock_bh();
-	spin_lock_bh(&peer->tx_seq_lock);
-	if (unlikely(!READ_ONCE(keypair->sending.is_valid))) {
-		spin_unlock_bh(&peer->tx_seq_lock);
-		rcu_read_unlock_bh();
-		goto out_nokey;
-	}
-	if (unlikely(!wg_peer_tx_seq_can_assign(peer, packet_count))) {
-		spin_unlock_bh(&peer->tx_seq_lock);
-		rcu_read_unlock_bh();
-		DEV_STATS_ADD(peer->device->dev, tx_dropped, packet_count);
-		__skb_queue_purge(&packets);
-		wg_noise_keypair_put(keypair, false);
-		return;
-	}
-
-	if (!wg_packet_reserve_nonces(&keypair->sending_counter, packet_count,
-				      &nonce)) {
+	if (unlikely(!wg_packet_reserve_nonces(&keypair->sending_counter,
+					       packet_count, &nonce))) {
 		WRITE_ONCE(keypair->sending.is_valid, false);
-		spin_unlock_bh(&peer->tx_seq_lock);
-		rcu_read_unlock_bh();
 		goto out_nokey;
 	}
 
@@ -725,56 +920,36 @@ static void wg_packet_send_staged_packets_shard(struct wg_peer *peer,
 		 */
 		PACKET_CB(skb)->ds = ip_tunnel_ecn_encap(0, ip_hdr(skb), skb);
 		PACKET_CB(skb)->nonce = nonce++;
-		packet_shard_index = skb->len ?
-			skb_get_hash(skb) & (peer->tx_shard_count - 1) : 0;
+		PACKET_CB(skb)->tx_shard = shard_index;
 		skb_mark_not_on_list(skb);
-		PACKET_CB(skb)->tx_shard = packet_shard_index;
-		PACKET_CB(skb)->tx_seq = peer->tx_seq_next++;
-		if (shard_tails[packet_shard_index])
-			shard_tails[packet_shard_index]->next = skb;
+		if (tail)
+			tail->next = skb;
 		else
-			shard_heads[packet_shard_index] = skb;
-		shard_tails[packet_shard_index] = skb;
-		++shard_packets[packet_shard_index];
+			first = skb;
+		tail = skb;
 	}
 
-	for (i = 0; i < peer->tx_shard_count; ++i) {
-		struct noise_keypair *shard_keypair;
-		u64 shard_first_seq;
-
-		if (!shard_heads[i])
-			continue;
-		shard_first_seq = PACKET_CB(shard_heads[i])->tx_seq;
-		shard_keypair = wg_noise_keypair_get(keypair);
-		if (unlikely(!shard_keypair)) {
-			DEV_STATS_ADD(peer->device->dev, tx_dropped, shard_packets[i]);
-			kfree_skb_list(shard_heads[i]);
-			shard_heads[i] = NULL;
-			continue;
-		}
-		PACKET_CB(shard_heads[i])->keypair = shard_keypair;
-		wg_peer_get(peer);
-		if (wg_packet_create_data(peer, shard_heads[i])) {
-			struct wg_tx_shard *shard = &peer->tx_shards[i];
-
-			atomic64_cmpxchg(&shard->tx_seq_oldest, U64_MAX,
-					 shard_first_seq);
-		} else {
-			shard_heads[i] = NULL;
-		}
+	job_keypair = wg_noise_keypair_get(keypair);
+	if (unlikely(!job_keypair)) {
+		spin_unlock(&shard->send_lock);
+		rcu_read_unlock_bh();
+		DEV_STATS_ADD(peer->device->dev, tx_dropped, packet_count);
+		kfree_skb_list(first);
+		wg_noise_keypair_put(keypair, false);
+		return;
 	}
-	spin_unlock_bh(&peer->tx_seq_lock);
-	for (i = 0; i < peer->tx_shard_count; ++i) {
-		if (shard_heads[i])
-			wg_packet_create_data_crypt(peer, shard_heads[i]);
-	}
+	PACKET_CB(first)->keypair = job_keypair;
+	wg_peer_get(peer);
+	if (!wg_packet_create_data(peer, first))
+		first = NULL;
+	spin_unlock(&shard->send_lock);
+	if (first)
+		wg_packet_create_data_crypt(peer, first);
 	rcu_read_unlock_bh();
 	wg_noise_keypair_put(keypair, false);
 	return;
 
 out_nokey:
-	wg_noise_keypair_put(keypair, false);
-
 	/* We orphan the packets if we're waiting on a handshake, so that they
 	 * don't block a socket's pool.
 	 */
@@ -783,9 +958,12 @@ out_nokey:
 	/* Restore the batch at the head so packets staged during the key check
 	 * remain behind it in this shard's FIFO.
 	 */
-	spin_lock_bh(&staged_queue->lock);
+	spin_lock(&staged_queue->lock);
 	skb_queue_splice(&packets, staged_queue);
-	spin_unlock_bh(&staged_queue->lock);
+	spin_unlock(&staged_queue->lock);
+	spin_unlock(&shard->send_lock);
+	rcu_read_unlock_bh();
+	wg_noise_keypair_put(keypair, false);
 
 	/* If we're exiting because there's something wrong with the key, it
 	 * means we should initiate a new handshake.

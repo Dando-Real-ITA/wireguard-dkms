@@ -7,6 +7,7 @@
 #define _WG_QUEUEING_H
 
 #include "peer.h"
+#include <linux/percpu.h>
 #include <linux/types.h>
 #include <linux/skbuff.h>
 #include <linux/ip.h>
@@ -74,17 +75,26 @@ enum packet_state {
 
 struct packet_cb {
 	u64 nonce;
-	u64 tx_seq;
 	struct noise_keypair *keypair;
 	atomic_t state;
 	u32 mtu;
 	u32 queued; /* packets accounted in the prev_queue for this entry */
-	u32 rx_flow_hash;
+	union {
+		u32 rx_flow_hash;
+		/* Bloom mask of the inner flows in a TX job, one bit per flow
+		 * from the high skb hash bits (the low bits pick the shard).
+		 */
+		u32 tx_flow_mask;
+	};
 	u8 ds;
 	u8 tx_shard;
 	u8 rx_shard;
+	u8 tx_flags;
+	u32 tx_enqueued_j; /* jiffies, for tx_hol_timeout_us */
+	u32 tx_enqueued_us; /* local_clock() >> 10 with tx_stats_enable, else 0 */
 };
 
+static_assert(sizeof(struct packet_cb) <= sizeof_field(struct sk_buff, cb));
 #define PACKET_CB(skb) ((struct packet_cb *)((skb)->cb))
 #define PACKET_PEER(skb) (PACKET_CB(skb)->keypair->entry.peer)
 
@@ -125,6 +135,92 @@ static inline void wg_reset_packet(struct sk_buff *skb, bool encapsulating)
 	skb_reset_inner_headers(skb);
 }
 
+/* CPU load, for steering crypt jobs and TX send workers away from saturated
+ * CPUs. Ring depth alone misses a CPU whose ring keeps emptying while other
+ * work (NIC softirq, the sending application) already uses most of it. Busy
+ * is 100 minus idle and iowait percent, averaged over samples taken at most
+ * every WG_CPU_LOAD_PERIOD by whichever CPU asks; reading it in between is a
+ * jiffies compare. 0 when the kernel keeps no NO_HZ idle times.
+ */
+struct wg_cpu_load {
+	unsigned long stamp;
+	unsigned int busy;
+	u64 idle_us, wall_us;
+};
+DECLARE_PER_CPU_SHARED_ALIGNED(struct wg_cpu_load, wg_cpu_load);
+extern unsigned int wg_busy_spread_pct;
+#define WG_CPU_LOAD_PERIOD max(msecs_to_jiffies(2), 1UL)
+enum { WG_SELF_SPILL_STEPS = 8, WG_SPREAD_HYSTERESIS_PCT = 15 };
+
+unsigned int wg_cpu_load_refresh(int cpu, struct wg_cpu_load *load, unsigned long stamp);
+
+static inline unsigned int wg_cpu_busy(int cpu)
+{
+	struct wg_cpu_load *load = per_cpu_ptr(&wg_cpu_load, cpu);
+	unsigned long stamp = READ_ONCE(load->stamp);
+
+	if (likely(jiffies - stamp < WG_CPU_LOAD_PERIOD))
+		return READ_ONCE(load->busy);
+	return wg_cpu_load_refresh(cpu, load, stamp);
+}
+
+static inline bool wg_cpu_saturated(int cpu)
+{
+	unsigned int pct = READ_ONCE(wg_busy_spread_pct);
+
+	return pct && wg_cpu_busy(cpu) >= pct;
+}
+
+/* Next online CPU after cpu, other than skip, that is not saturated; -1 if
+ * there is none or spreading by load is off.
+ */
+static inline int wg_cpu_next_unsaturated(int cpu, int skip)
+{
+	unsigned int n = num_online_cpus();
+
+	if (!READ_ONCE(wg_busy_spread_pct))
+		return -1;
+	while (n--) {
+		cpu = cpumask_next(cpu, cpu_online_mask);
+		if (cpu >= nr_cpu_ids)
+			cpu = cpumask_first(cpu_online_mask);
+		if (cpu != skip && !wg_cpu_saturated(cpu))
+			return cpu;
+	}
+	return -1;
+}
+
+/* One adjustment of the RX self spill: one more eighth diverted while busy is
+ * at or above pct, one less once it is WG_SPREAD_HYSTERESIS_PCT below. The gap
+ * keeps it steady instead of moving all work away and back.
+ */
+static inline unsigned int wg_self_spill_step(unsigned int spill, unsigned int busy,
+					      unsigned int pct)
+{
+	if (!pct)
+		return 0;
+	if (busy >= pct)
+		return min_t(unsigned int, spill + 1, WG_SELF_SPILL_STEPS);
+	if (spill && busy + WG_SPREAD_HYSTERESIS_PCT < pct)
+		return spill - 1;
+	return spill;
+}
+
+/* Whether the calling CPU may take this job itself (RX prefer-self). */
+static inline bool wg_crypt_queue_self_allowed(struct multicore_worker *w, int self)
+{
+	unsigned long now = jiffies;
+
+	if (unlikely(now - w->self_spill_stamp >= WG_CPU_LOAD_PERIOD)) {
+		w->self_spill_stamp = now;
+		w->self_spill = wg_self_spill_step(w->self_spill, wg_cpu_busy(self),
+						   READ_ONCE(wg_busy_spread_pct));
+	}
+	if (likely(!w->self_spill))
+		return true;
+	return ++w->self_spill_seq % WG_SELF_SPILL_STEPS >= w->self_spill;
+}
+
 /* This function is racy, in the sense that it's called while last_cpu is
  * unlocked, so it could return the same CPU twice. Adding locking or using
  * atomic sequence numbers is slower though, and the consequences of racing are
@@ -152,6 +248,9 @@ enum {
  * jobs while its ring is empty, then up to batch_max more until the ring is
  * seen empty again (per-CPU count, so RX CPUs of different peers do not
  * interfere). Beyond that, jobs spread as below but skip the calling CPU.
+ * The ring can keep emptying while the CPU is saturated, e.g. by one flow's
+ * NIC softirq plus its decryption, so a saturated calling CPU also diverts a
+ * growing share of its jobs (wg_self_spill_step).
  * TX does not prefer self: the caller is often the sending application's
  * thread, and a crypt worker on its CPU only runs when that thread yields,
  * which halved single-flow UDP throughput.
@@ -162,6 +261,8 @@ enum {
  * backs up, keep using it until the batch counter reaches batch_max, then move
  * to the next online CPU. The fan-out thus follows the backlog: more load backs
  * up more rings and reaches more CPUs, light load stays on a few awake ones.
+ * A saturated cursor CPU is left at once for an unsaturated one, and advancing
+ * skips saturated CPUs; with none unsaturated, the rules above apply.
  * Keeping a target for a batch matters on RX: waking an idle worker on another
  * CPU costs an IPI, and paying that per packet saturates the CPU of the single
  * RSS queue a peer's outer flow lands on; later queue_work_on() calls find the
@@ -174,27 +275,37 @@ static inline int wg_crypt_queue_next_cpu(struct crypt_queue *queue, int *last_c
 					  bool prefer_self)
 {
 	int self = -1;
-	int cpu;
+	int cpu, other;
 	unsigned int n;
 
 	if (prefer_self) {
 		struct multicore_worker *w = this_cpu_ptr(queue->worker);
 
 		self = smp_processor_id();
-		/* Lock-free hint; rings are never resized. */
-		if (__ptr_ring_empty(&queue->rings[self])) {
-			if (w->self_batch)
-				w->self_batch = 0;
-			return self;
-		}
-		if (w->self_batch < batch_max) {
-			++w->self_batch;
-			return self;
+		if (wg_crypt_queue_self_allowed(w, self)) {
+			/* Lock-free hint; rings are never resized. */
+			if (__ptr_ring_empty(&queue->rings[self])) {
+				if (w->self_batch)
+					w->self_batch = 0;
+				return self;
+			}
+			if (w->self_batch < batch_max) {
+				++w->self_batch;
+				return self;
+			}
 		}
 	}
 
 	cpu = READ_ONCE(*last_cpu);
 	if (likely(cpu >= 0 && cpu < nr_cpu_ids && cpu_online(cpu) && cpu != self)) {
+		if (unlikely(wg_cpu_saturated(cpu))) {
+			other = wg_cpu_next_unsaturated(cpu, self);
+			if (other >= 0) {
+				WRITE_ONCE(*last_cpu, other);
+				WRITE_ONCE(*batch, 0);
+				return other;
+			}
+		}
 		/* Lock-free hint; rings are never resized. */
 		if (__ptr_ring_empty(&queue->rings[cpu])) {
 			if (READ_ONCE(*batch))
@@ -208,6 +319,11 @@ static inline int wg_crypt_queue_next_cpu(struct crypt_queue *queue, int *last_c
 		}
 	}
 	WRITE_ONCE(*batch, 0);
+	cpu = wg_cpu_next_unsaturated(READ_ONCE(*last_cpu), self);
+	if (cpu >= 0) {
+		WRITE_ONCE(*last_cpu, cpu);
+		return cpu;
+	}
 	cpu = wg_cpumask_next_online(last_cpu);
 	if (prefer_self && cpu == self && num_online_cpus() > 1)
 		cpu = wg_cpumask_next_online(last_cpu);
@@ -221,17 +337,29 @@ bool wg_prev_queue_enqueue(struct prev_queue *queue, struct sk_buff *skb, unsign
 
 /* Single consumer */
 struct sk_buff *wg_prev_queue_dequeue(struct prev_queue *queue);
+struct sk_buff *wg_prev_queue_take(struct prev_queue *queue);
+void wg_prev_queue_uncount(struct prev_queue *queue, struct sk_buff *skb);
+
+struct prev_queue_cursor {
+	struct sk_buff *prev, *entry, *next;
+};
+void wg_prev_queue_cursor_init(struct prev_queue *queue,
+			       struct prev_queue_cursor *cur);
+void wg_prev_queue_cursor_advance(struct prev_queue *queue,
+				  struct prev_queue_cursor *cur);
+struct sk_buff *wg_prev_queue_cursor_unlink(struct prev_queue *queue,
+					    struct prev_queue_cursor *cur);
 
 /* Single consumer */
 static inline struct sk_buff *wg_prev_queue_peek(struct prev_queue *queue)
 {
 	if (queue->peeked)
 		return queue->peeked;
-	queue->peeked = wg_prev_queue_dequeue(queue);
+	queue->peeked = wg_prev_queue_take(queue);
 	return queue->peeked;
 }
 
-/* Single consumer */
+/* Single consumer. The peeked entry stays accounted until uncounted. */
 static inline void wg_prev_queue_drop_peeked(struct prev_queue *queue)
 {
 	queue->peeked = NULL;
@@ -266,7 +394,7 @@ static inline struct ptr_ring *wg_crypt_queue_worker_ring(struct work_struct *wo
 	return &((struct crypt_queue *)worker->ptr)->rings[worker->cpu];
 }
 
-/* TX step 1, under peer->tx_seq_lock so each shard's FIFO follows tx_seq:
+/* TX step 1, under the shard's send_lock so its FIFO follows nonce order:
  * queue the job for the in-order shard worker, which waits for the state to
  * change to CRYPTED or DEAD before sending.
  */
@@ -277,10 +405,9 @@ static inline bool wg_queue_enqueue_tx_shard(struct wg_tx_shard *shard, struct s
 	return wg_prev_queue_enqueue(&shard->queue, skb, packets);
 }
 
-/* TX step 2, after dropping peer->tx_seq_lock but in the same RCU-BH section
- * as step 1: hand the job to an encryption worker. Producing and waking a
- * worker (an IPI when it is idle) does not need the lock; holding it there
- * serialized all senders of a peer. Concurrent callers race on the shard
+/* TX step 2, after dropping the shard's send_lock but in the same RCU-BH
+ * section as step 1: hand the job to an encryption worker. Producing and
+ * waking a worker (an IPI when it is idle) does not need the lock. Concurrent callers race on the shard
  * cursor, which is only a hint: at worst a job lands on another CPU.
  */
 static inline int wg_queue_enqueue_per_device_tx(struct crypt_queue *device_queue,
@@ -384,9 +511,18 @@ static inline void wg_queue_enqueue_per_peer_tx(struct sk_buff *skb, enum packet
 	 */
 	struct wg_peer *peer = wg_peer_get(PACKET_PEER(skb));
 	struct wg_tx_shard *shard = &peer->tx_shards[PACKET_CB(skb)->tx_shard];
+	int cpu = READ_ONCE(shard->cpu);
 
+	if (unlikely(wg_cpu_saturated(cpu))) {
+		int other = wg_cpu_next_unsaturated(cpu, -1);
+
+		if (other >= 0) {
+			WRITE_ONCE(shard->cpu, other);
+			cpu = other;
+		}
+	}
 	atomic_set_release(&PACKET_CB(skb)->state, state);
-	queue_work_on(shard->cpu, peer->device->packet_crypt_wq, &shard->work);
+	queue_work_on(cpu, peer->device->packet_crypt_wq, &shard->work);
 	wg_peer_put(peer);
 }
 

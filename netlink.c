@@ -591,6 +591,7 @@ static int set_peer(struct wg_device *wg, struct nlattr **attrs)
 			endpoint.addr6 = *(struct sockaddr_in6 *)addr;
 			wg_socket_set_peer_endpoint(peer, &endpoint);
 		}
+		WRITE_ONCE(peer->tx_single_port, false);
 	}
 
 	if (flags & WGPEER_F_REPLACE_ALLOWEDIPS)

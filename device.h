@@ -41,6 +41,12 @@ struct multicore_worker {
 	 * empty; written only by this CPU's softirq.
 	 */
 	unsigned int self_batch;
+	/* RX: eighths of this CPU's own jobs diverted while it is saturated,
+	 * the jiffies of the last adjustment, and a job counter to apply it.
+	 */
+	unsigned int self_spill;
+	unsigned int self_spill_seq;
+	unsigned long self_spill_stamp;
 };
 
 struct crypt_queue {

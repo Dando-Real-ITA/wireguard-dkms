@@ -6,6 +6,8 @@
 #ifdef DEBUG
 
 #include <linux/skbuff.h>
+#include <linux/icmp.h>
+#include <linux/icmpv6.h>
 
 static __init struct wg_peer *init_allowedroutes_peer(void)
 {
@@ -46,6 +48,121 @@ static __init struct sk_buff *init_skb6(const struct in6_addr *saddr,
 	hdr->saddr = *saddr;
 	hdr->daddr = *daddr;
 	return skb;
+}
+
+static __init struct sk_buff *init_icmp4(__be32 saddr, __be32 daddr, u8 type,
+					  __be32 quoted_saddr, __be32 quoted_daddr)
+{
+	struct sk_buff *skb = init_skb4(saddr, daddr);
+	struct icmphdr *icmp;
+	struct iphdr *quoted;
+
+	if (!skb)
+		return NULL;
+	if (pskb_expand_head(skb, 0, sizeof(*icmp) + sizeof(*quoted), GFP_KERNEL)) {
+		kfree_skb(skb);
+		return NULL;
+	}
+	ip_hdr(skb)->version = 4;
+	ip_hdr(skb)->ihl = 5;
+	ip_hdr(skb)->protocol = IPPROTO_ICMP;
+	icmp = skb_put_zero(skb, sizeof(*icmp));
+	icmp->type = type;
+	quoted = skb_put_zero(skb, sizeof(*quoted));
+	quoted->version = 4;
+	quoted->ihl = 5;
+	quoted->saddr = quoted_saddr;
+	quoted->daddr = quoted_daddr;
+	return skb;
+}
+
+static __init struct sk_buff *init_icmp6(const struct in6_addr *saddr,
+					  const struct in6_addr *daddr, u8 type,
+					  const struct in6_addr *quoted_saddr,
+					  const struct in6_addr *quoted_daddr)
+{
+	struct sk_buff *skb = init_skb6(saddr, daddr);
+	struct icmp6hdr *icmp;
+	struct ipv6hdr *quoted;
+
+	if (!skb)
+		return NULL;
+	if (pskb_expand_head(skb, 0, sizeof(*icmp) + sizeof(*quoted), GFP_KERNEL)) {
+		kfree_skb(skb);
+		return NULL;
+	}
+	ipv6_hdr(skb)->version = 6;
+	ipv6_hdr(skb)->nexthdr = IPPROTO_ICMPV6;
+	icmp = skb_put_zero(skb, sizeof(*icmp));
+	icmp->icmp6_type = type;
+	quoted = skb_put_zero(skb, sizeof(*quoted));
+	quoted->version = 6;
+	quoted->saddr = *quoted_saddr;
+	quoted->daddr = *quoted_daddr;
+	return skb;
+}
+
+static __init bool expect_check(struct wg_peer *peer, struct sk_buff *skb,
+				bool expected, const char *name)
+{
+	bool ok = skb && wg_allowedroutes_check(peer, skb) == expected;
+
+	if (!ok)
+		pr_err("allowedroutes self-test %s: FAIL\n", name);
+	kfree_skb(skb);
+	return ok;
+}
+
+/* Local host L sent to remote workload R behind the peer; router X on the
+ * inner path returns an error. Only the R -> L direction is allowed.
+ */
+static __init bool wg_allowedroutes_icmp_selftest(struct allowedroutes *table,
+						  struct wg_peer *peer,
+						  struct mutex *lock)
+{
+	__be32 l4 = htonl(0x0a000001), r4 = htonl(0xc0a80001);
+	__be32 x4 = htonl(0xac100001), z4 = htonl(0xc0a90001);
+	struct in_addr r4_net = { .s_addr = htonl(0xc0a80000) };
+	struct in_addr l4_net = { .s_addr = htonl(0x0a000000) };
+	struct in6_addr l6 = { }, r6 = { }, x6 = { }, z6 = { };
+	struct in6_addr r6_net, l6_net;
+
+	l6.s6_addr32[0] = htonl(0x20010db8);
+	l6.s6_addr32[3] = htonl(1);
+	r6.s6_addr32[0] = htonl(0x20010db9);
+	r6.s6_addr32[3] = htonl(1);
+	x6.s6_addr32[0] = htonl(0x20010dba);
+	x6.s6_addr32[3] = htonl(1);
+	z6.s6_addr32[0] = htonl(0x20010dbb);
+	z6.s6_addr32[3] = htonl(1);
+	r6_net = r6;
+	r6_net.s6_addr32[3] = 0;
+	l6_net = l6;
+	l6_net.s6_addr32[3] = 0;
+
+	if (wg_allowedroutes_insert_v4(table, peer, &r4_net, 24, &l4_net, 24,
+				       WG_ALLOWEDROUTE_ACTION_ALLOW, lock) ||
+	    wg_allowedroutes_insert_v6(table, peer, &r6_net, 64, &l6_net, 64,
+				       WG_ALLOWEDROUTE_ACTION_ALLOW, lock)) {
+		pr_err("allowedroutes self-test insert icmp rules: FAIL\n");
+		return false;
+	}
+	return expect_check(peer, init_icmp4(x4, l4, ICMP_DEST_UNREACH, l4, r4),
+			    true, "icmp4 error of allowed flow") &&
+	       expect_check(peer, init_icmp4(x4, l4, ICMP_DEST_UNREACH, l4, z4),
+			    false, "icmp4 error of other flow") &&
+	       expect_check(peer, init_icmp4(x4, l4, ICMP_ECHO, l4, r4),
+			    false, "icmp4 echo") &&
+	       expect_check(peer, init_icmp4(x4, z4, ICMP_TIME_EXCEEDED, l4, r4),
+			    false, "icmp4 quoted source mismatch") &&
+	       expect_check(peer, init_icmp6(&x6, &l6, ICMPV6_PKT_TOOBIG, &l6, &r6),
+			    true, "icmp6 packet too big of allowed flow") &&
+	       expect_check(peer, init_icmp6(&x6, &l6, ICMPV6_PKT_TOOBIG, &l6, &z6),
+			    false, "icmp6 error of other flow") &&
+	       expect_check(peer, init_icmp6(&x6, &l6, ICMPV6_ECHO_REQUEST, &l6, &r6),
+			    false, "icmp6 echo") &&
+	       expect_check(peer, init_icmp6(&x6, &z6, ICMPV6_DEST_UNREACH, &l6, &r6),
+			    false, "icmp6 quoted source mismatch");
 }
 
 bool __init wg_allowedroutes_selftest(void)
@@ -181,6 +298,9 @@ bool __init wg_allowedroutes_selftest(void)
 		pr_err("allowedroutes self-test invalid action: FAIL\n");
 		goto out;
 	}
+
+	if (!wg_allowedroutes_icmp_selftest(&table, peer, &lock))
+		goto out;
 
 	success = true;
 	pr_info("allowedroutes self-tests: pass\n");
