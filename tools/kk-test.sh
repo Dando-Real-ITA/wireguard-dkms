@@ -7,6 +7,7 @@
 #         (build first: cd tools/integrity && go build -o wg-integrity)
 #         IT_BIN (tools/integrity/wg-integrity), IT_STREAMS (8), IT_DUR (150s for integrity/integrity6, crossing the 120 s rekey; 60s otherwise),
 #         IT_RING/IT_PREFILL (1G/100M; 32M/3.2M under netem, where TCP is slow and must still wrap the ring)
+#         DELAY (netem delay for reorder stages, 400ms), RTO_MIN (B's inner route rto_min in integrity-reorder, 1000ms; must exceed DELAY)
 # Env (or tools/site.conf): WG (stock wg tool), TX_HOL_TIMEOUT_US (tx_hol_timeout_us module parameter),
 # BUSY_SPREAD_PCT (busy_spread_pct; 0 = queue depth only), RX_UNORDERED=1 (experimental rx_unordered), TX_STATS=1 (tx_stats_enable). With it, prints the module's cumulative tx_stats after each stage (TX shard bypass/hold counters and wait histogram).
 set -u
@@ -254,9 +255,15 @@ integrity6)
 integrity-reorder)
 	echo "-- netem on B: ${DELAY:-400ms} delay on 10% of packets"
 	$B tc qdisc add dev vB root netem delay ${DELAY:-400ms} reorder 90% limit 200000
+	# netem holds B's original segments in B's own qdisc, which a real link never does. An RTO shorter than the delay finds them
+	# still queued, and Linux TCP can then abort with ETIMEDOUT within seconds (retrans_stamp cleared while icsk_retransmits
+	# stays nonzero), so keep the minimum RTO above DELAY.
+	echo "-- B: inner route rto_min ${RTO_MIN:-1000ms}"
+	$B ip route replace 192.168.78.0/24 dev wg0 src 192.168.78.2 rto_min ${RTO_MIN:-1000ms}
 	run_integrity 192.168.78.1 ${IT_DUR:-60s} ${IT_RING:-32M} ${IT_PREFILL:-3.2M}
 	echo "   netem B: $($B tc -s qdisc show dev vB | grep -o 'Sent.*')"
 	$B tc qdisc del dev vB root
+	$B ip route replace 192.168.78.0/24 dev wg0 proto kernel scope link src 192.168.78.2
 	;;
 integrity-dup)
 	echo "-- netem on both sides: 50% duplication"

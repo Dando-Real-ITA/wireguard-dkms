@@ -24,7 +24,7 @@ Go ≥ 1.22 for the integrity harness.
 
 | Script | What it tests |
 |---|---|
-| `kk-test.sh <ko> <stage...>` | Kernel ↔ kernel, both peers running `<ko>` in netns `wgA`/`wgB`. Stages: `basic ports multiflow reorder dup roam rekey churn lifecycle integrity integrity6 integrity-reorder integrity-dup latency pps peers`. See the header for env options (`IT_*`, `DYNDBG`, `PCAP`, `DELAY`, `PEERS_N`, `PEERS_ACTIVE`, `PPS_STREAMS`, `TX_HOL_TIMEOUT_US`, `BUSY_SPREAD_PCT`; `TX_STATS=1` prints `tx_stats` after each stage). |
+| `kk-test.sh <ko> <stage...>` | Kernel ↔ kernel, both peers running `<ko>` in netns `wgA`/`wgB`. Stages: `basic ports multiflow reorder dup roam rekey churn lifecycle integrity integrity6 integrity-reorder integrity-dup latency pps peers`. See the header for env options (`IT_*`, `DYNDBG`, `PCAP`, `DELAY`, `PEERS_N`, `PEERS_ACTIVE`, `PPS_STREAMS`, `TX_HOL_TIMEOUT_US`, `BUSY_SPREAD_PCT`, `DELAY`, `RTO_MIN`; `TX_STATS=1` prints `tx_stats` after each stage). |
 | `interop.sh <ko> <stage...>` | Kernel ↔ unmodified `wireguard-go`. Stages: `basic ports rebind reorder dup rekey churn`. |
 
 Both peers share the host's CPUs, so throughput numbers here are a lower bound and say little about a single real peer.

@@ -1,1 +1,1 @@
-#define WIREGUARD_VERSION "1.2.5"
+#define WIREGUARD_VERSION "1.2.6"
