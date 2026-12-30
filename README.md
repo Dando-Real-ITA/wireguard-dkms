@@ -235,10 +235,11 @@ encrypted and sent in parallel while each flow keeps its order.
 - Each shard picks encryption CPUs with its own cursor, which starts at the shard's CPU and moves on only when the current CPU falls behind. Light load
   stays on a few busy CPUs instead of waking idle ones (deep C-state exits cost up to about 100 µs each); heavy load still fans out to more CPUs.
   The sending CPU is not preferred: it is often the application's thread, and encrypting there takes CPU time from the sender.
-- The cursor also skips CPUs whose busy time is at or above `busy_spread_pct` (sampled every 2 ms from the kernel's idle accounting), when an
-  unsaturated CPU exists. If every CPU is saturated, only the queue depth decides, as before. The same applies on RX (see above).
-- Each shard's in-order send worker starts on its own CPU, spread across shards and peers. If that CPU becomes saturated, the worker moves to
-  the next unsaturated CPU and stays there.
+- When the cursor moves on, it skips CPUs whose busy time is at or above `busy_spread_pct` (sampled every 2 ms from the kernel's idle accounting), if
+  an unsaturated CPU exists; the same applies on RX. A CPU whose ring keeps emptying is not left just for being busy: on TX that busy time is mostly
+  its own encryption, and leaving early spread jobs over idle CPUs and cost up to 20% at 8 streams.
+- Each shard's in-order send worker runs on a fixed CPU, spread across shards and peers. It is not moved off busy CPUs: a moved worker kept landing
+  on CPUs running encryption and waited about 1 ms for its turn, which cost about 40% at 8 streams.
 - There is no per-peer TX lock. Each shard has its own lock around taking its staged packets, reserving their nonces (one atomic per batch on the
   session's counter) and queueing them for in-order sending; handing jobs to encryption workers happens after it is released. Senders of different
   shards never wait on each other, and nonces stay ascending within each shard.
@@ -275,7 +276,7 @@ Queue limits count packets, not bytes; skb memory is allocated only as packets a
 | `src_ports` | 64 | Outer UDP source ports per peer; see [Per-Flow UDP Source Ports](#per-flow-udp-source-ports). |
 | `tx_hol_timeout_us` | 0 | Experimental, breaks per-flow order: microseconds after which a TX job still encrypting stops holding back its own flow's later packets; 0 keeps per-flow order. See [Flow-sharded TX](#flow-sharded-tx). |
 | `rx_unordered` | N | Experimental: RX delivers each packet as soon as it is decrypted instead of in per-flow order. With `tx_hol_timeout_us=1` this removes ordering in both directions; locally it gave no throughput gain and about 9× the TCP retransmits. |
-| `busy_spread_pct` | 90 | CPU busy % at which RX stops preferring the receiving CPU and the crypto cursors and TX send workers move off a CPU; 0 uses queue depth only. |
+| `busy_spread_pct` | 90 | CPU busy % at which RX hands off part of the receiving CPU's decryption, and crypto cursors moving on skip that CPU; 0 uses queue depth only. |
 | `cpu_busy` | read-only | Last sampled busy % per online CPU, as used by `busy_spread_pct`. |
 | `tx_stats_enable` | N | Count TX shard jobs, cross-flow bypasses, held jobs, timeout skips and the enqueue-to-send wait. Costs a clock read per job at enqueue. |
 | `tx_stats` | read-only | `jobs N bypassed N held N skipped N wait_us_log2 <21 counts>`; bucket i counts waits below 2^i µs. The send side reads the clock at most once per jiffy, so waits are approximate below 1 ms. |

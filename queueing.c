@@ -16,7 +16,7 @@ DEFINE_PER_CPU_SHARED_ALIGNED(struct wg_cpu_load, wg_cpu_load);
 unsigned int wg_busy_spread_pct = 90;
 module_param_named(busy_spread_pct, wg_busy_spread_pct, uint, 0644);
 MODULE_PARM_DESC(busy_spread_pct,
-		 "Busy percent at which a CPU counts as saturated and crypt jobs and TX send workers move off it (0: only queue depth decides)");
+		 "Busy percent at which a CPU counts as saturated: RX hands off part of its own decryption, and crypt cursors moving on skip it (0: only queue depth decides)");
 
 static int wg_cpu_busy_get(char *buffer, const struct kernel_param *kp)
 {

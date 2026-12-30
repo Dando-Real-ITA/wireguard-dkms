@@ -261,8 +261,10 @@ enum {
  * backs up, keep using it until the batch counter reaches batch_max, then move
  * to the next online CPU. The fan-out thus follows the backlog: more load backs
  * up more rings and reaches more CPUs, light load stays on a few awake ones.
- * A saturated cursor CPU is left at once for an unsaturated one, and advancing
- * skips saturated CPUs; with none unsaturated, the rules above apply.
+ * Once the cursor has to move on, it skips saturated CPUs; with none
+ * unsaturated, it takes the next online CPU. A CPU whose ring keeps emptying is
+ * not left for being busy: on TX that busy time is mostly its own encryption,
+ * and leaving early spread jobs over idle CPUs and cost up to 20% at 8 streams.
  * Keeping a target for a batch matters on RX: waking an idle worker on another
  * CPU costs an IPI, and paying that per packet saturates the CPU of the single
  * RSS queue a peer's outer flow lands on; later queue_work_on() calls find the
@@ -275,8 +277,8 @@ static inline int wg_crypt_queue_next_cpu(struct crypt_queue *queue, int *last_c
 					  bool prefer_self)
 {
 	int self = -1;
-	int cpu, other;
 	unsigned int n;
+	int cpu;
 
 	if (prefer_self) {
 		struct multicore_worker *w = this_cpu_ptr(queue->worker);
@@ -298,14 +300,6 @@ static inline int wg_crypt_queue_next_cpu(struct crypt_queue *queue, int *last_c
 
 	cpu = READ_ONCE(*last_cpu);
 	if (likely(cpu >= 0 && cpu < nr_cpu_ids && cpu_online(cpu) && cpu != self)) {
-		if (unlikely(wg_cpu_saturated(cpu))) {
-			other = wg_cpu_next_unsaturated(cpu, self);
-			if (other >= 0) {
-				WRITE_ONCE(*last_cpu, other);
-				WRITE_ONCE(*batch, 0);
-				return other;
-			}
-		}
 		/* Lock-free hint; rings are never resized. */
 		if (__ptr_ring_empty(&queue->rings[cpu])) {
 			if (READ_ONCE(*batch))
@@ -511,16 +505,11 @@ static inline void wg_queue_enqueue_per_peer_tx(struct sk_buff *skb, enum packet
 	 */
 	struct wg_peer *peer = wg_peer_get(PACKET_PEER(skb));
 	struct wg_tx_shard *shard = &peer->tx_shards[PACKET_CB(skb)->tx_shard];
+	/* Fixed per shard, not moved off busy CPUs: a moved worker kept landing on
+	 * CPUs running encryption and waited about 1 ms for its turn there.
+	 */
 	int cpu = READ_ONCE(shard->cpu);
 
-	if (unlikely(wg_cpu_saturated(cpu))) {
-		int other = wg_cpu_next_unsaturated(cpu, -1);
-
-		if (other >= 0) {
-			WRITE_ONCE(shard->cpu, other);
-			cpu = other;
-		}
-	}
 	atomic_set_release(&PACKET_CB(skb)->state, state);
 	queue_work_on(cpu, peer->device->packet_crypt_wq, &shard->work);
 	wg_peer_put(peer);
