@@ -5,23 +5,26 @@ the metadata required to install it through DKMS.
 
 ## Changes From Stock WireGuard
 
-The wire format, handshake and netlink API are unchanged: the stock `wg` tool configures this module, and stock kernel and wireguard-go peers interoperate.
+The wire format and handshake are unchanged. The netlink extensions are additive: the stock `wg` tool configures this module, and stock kernel and wireguard-go peers interoperate.
 
 - Routing: IPv4/IPv6 transmit peer lookup follows the route's gateway/nexthop, and an optional per-peer `allowedroutes` receive policy filters decrypted
-  packets ([Routing Behavior](#routing-behavior), [Allowedroutes](#allowedroutes)).
-- Multicore throughput for a single peer; stock WireGuard decrypts a peer's traffic arriving on one RSS queue and sends it through one serial worker:
-  - [Per-flow UDP source ports](#per-flow-udp-source-ports): each inner flow uses its own outer source port, so the receiver's RSS and ECMP spread one peer's
-    traffic over queues and paths, with per-flow order kept.
-  - [Flow-sharded RX](#flow-sharded-rx): up to 16 RX NAPI shards per peer; one flow cannot hold back another, and replay checks are batched.
+  packets ([Routing Behavior](#routing-behavior), [Allowedroutes](#allowedroutes)). Failed rule-list replacements retain the previous policy.
+- Multicore throughput for a single peer: stock Linux WireGuard already parallelizes crypto, but has one ordered TX worker and one RX NAPI instance per peer.
+  - [Per-flow UDP source ports](#per-flow-udp-source-ports): each inner flow hashes to a stable outer source port, so RSS and ECMP can spread a peer's
+    traffic over queues and paths. Multiple flows can share a port.
+  - [Flow-sharded RX](#flow-sharded-rx): up to 16 RX NAPI shards per peer, batched replay checks and no peer-wide shard activation lock after startup.
   - [Flow-sharded TX](#flow-sharded-tx): up to 16 TX shards per peer, with encryption spread over CPUs by load; no per-peer TX lock, only a per-shard one
-    for nonce and order assignment. Order is kept per inner flow, not per shard: a packet still being encrypted holds back only its own flow.
-  - Per-CPU crypto rings that keep work on awake CPUs instead of waking a different CPU per packet.
-  - [Larger replay window](#replay-window-memory): 131,008 packets instead of 8,128, so parallel decryption and multipath reordering are not dropped as
-    replays.
+    for nonce and order assignment. Other flows on the same shard can pass a job still being encrypted without reordering that job's flows.
+  - Per-CPU crypto rings that keep work on awake CPUs instead of waking a different CPU per packet. Load-based selection checks at most three CPUs.
+  - [Larger replay window](#replay-window-memory): 131,008 packets instead of 8,128, to tolerate more reordering from parallel decryption and multipath.
   - [Larger, packet-counted queues](#queue-limits-and-memory) instead of the stock 1,024-packet per-peer queues, which overflowed silently under load.
   - [Timer coalescing](#timer-coalescing): per-packet timer updates batched to at most one every 250 ms per peer.
 
-Measured on one peer over a 10 GbE link (16-vCPU VMware VM ↔ 32-CPU host, both running 1.2.5, tunnel MTU 1420, iperf3 over IPv6, 10 s runs).
+On 1.2.7, 4–16 TCP streams reached 8.6–8.7 Gbit/s VM → host and 7.7–8.7 Gbit/s in reverse on the 10 GbE path described below. Forwarding and guest NIC drops
+made UDP results variable. A separate local experiment with unordered TX and RX gave no throughput gain and about 9× the reverse TCP retransmits.
+The experimental `tx_hol_timeout_us` and `rx_unordered` options have since been removed; remove them from module load configurations before upgrading.
+
+Earlier measurements on one peer over a 10 GbE link (16-vCPU VMware VM ↔ 32-CPU host, both running 1.2.5, tunnel MTU 1420, iperf3 over IPv6, 10 s runs).
 "Before" is the fork without the multicore changes:
 
 | Test                      | Direction | Before                         | Now                                          |
@@ -114,6 +117,8 @@ This phase is intended to allow routed IPv6 traffic through when the kernel has 
 - The first matching rule wins.
 - Supported actions are `allow` and `deny`.
 - If a peer has no configured `allowedroutes`, receive behavior defaults to allow-all.
+- A peer's `REPLACE_ALLOWEDROUTES` operation publishes the ordered rules in one netlink message together, including an intentional empty list.
+  A failed replacement keeps the old list. Separate messages and incremental changes are not a single transaction.
 - ICMP and ICMPv6 errors (Destination Unreachable, Packet Too Big, Time Exceeded, Parameter Problem) come from routers on the inner path, whose addresses
   rules for the workloads usually do not cover. When no rule matches such an error, it is accepted if it is addressed to the source of the packet it
   quotes and the rules would accept a reply in the quoted packet's flow (quoted destination → quoted source), so path MTU discovery keeps working. A rule
@@ -235,8 +240,9 @@ encrypted and sent in parallel while each flow keeps its order.
 - Each shard picks encryption CPUs with its own cursor, which starts at the shard's CPU and moves on only when the current CPU falls behind. Light load
   stays on a few busy CPUs instead of waking idle ones (deep C-state exits cost up to about 100 µs each); heavy load still fans out to more CPUs.
   The sending CPU is not preferred: it is often the application's thread, and encrypting there takes CPU time from the sender.
-- When the cursor moves on, it skips CPUs whose busy time is at or above `busy_spread_pct` (sampled every 2 ms from the kernel's idle accounting), if
-  an unsaturated CPU exists; the same applies on RX. A CPU whose ring keeps emptying is not left just for being busy: on TX that busy time is mostly
+- When the cursor moves on, it checks up to three online CPUs for one below `busy_spread_pct` (sampled every 2 ms from the kernel's idle accounting).
+  Otherwise it uses normal rotation. The separate full-ring fallback tries up to three additional CPUs. Both limits apply on TX and RX.
+  A CPU whose ring keeps emptying is not left just for being busy: on TX that busy time is mostly
   its own encryption, and leaving early spread jobs over idle CPUs and cost up to 20% at 8 streams.
 - Each shard's in-order send worker runs on a fixed CPU, spread across shards and peers. It is not moved off busy CPUs: a moved worker kept landing
   on CPUs running encryption and waited about 1 ms for its turn, which cost about 40% at 8 streams.
@@ -246,15 +252,9 @@ encrypted and sent in parallel while each flow keeps its order.
 - Order is kept per inner flow, not per shard. Several flows can share a shard; while the oldest job of a shard is still being encrypted, the shard's
   sender looks up to 64 jobs further and sends the encrypted ones whose flows no earlier unsent job shares. Each job carries a 32-bit mask of its
   flows' hashes; a collision only makes a job wait as before, never reorders a flow.
-- Experimental, off by default: `tx_hol_timeout_us` gives up per-flow order. Other flows are already not held back (previous point), so the timeout only
-  affects the stalled job's own flow: once the job has been encrypting for longer than this, that flow's later packets go out first and it follows when
-  done. Nothing is dropped, but the flow is reordered; TCP tolerates that up to about a quarter of the RTT (RACK), while other protocols may not.
-  Normal queueing under load already waits several milliseconds (see `tx_stats`), so values below tens of milliseconds reorder ordinary traffic, not
-  just stalls; 20000 is a stalled-vCPU safeguard. The timeout is checked in whole jiffies (rounded down) to avoid a clock read per packet, so any
-  value below one jiffy (1000 µs at HZ=1000) sends in encryption-completion order; that is how 1 is used with `rx_unordered` for the unordered variant.
 - Each shard stages up to 1,024 packets while no session key is available; the oldest are dropped first.
-- A packet whose nonce is more than 120,000 behind the newest reserved nonce when its shard sends it is dropped, since a receiver running this module
-  would reject it as outside the replay window. A stalled shard (e.g. its CPU preempted) therefore loses only its own stale packets; other shards keep
+- A shard drops packets more than 120,000 behind the next nonce at send time, leaving headroom inside this module's 131,008-packet replay window.
+  A stalled shard (e.g. its CPU preempted) therefore loses only its own stale packets; other shards keep
   sending.
 
 ## Queue Limits and Memory
@@ -274,18 +274,16 @@ Queue limits count packets, not bytes; skb memory is allocated only as packets a
 | Parameter | Default | Meaning |
 |-----------|---------|---------|
 | `src_ports` | 64 | Outer UDP source ports per peer; see [Per-Flow UDP Source Ports](#per-flow-udp-source-ports). |
-| `tx_hol_timeout_us` | 0 | Experimental, breaks per-flow order: microseconds after which a TX job still encrypting stops holding back its own flow's later packets; 0 keeps per-flow order. See [Flow-sharded TX](#flow-sharded-tx). |
-| `rx_unordered` | N | Experimental: RX delivers each packet as soon as it is decrypted instead of in per-flow order. With `tx_hol_timeout_us=1` this removes ordering in both directions; locally it gave no throughput gain and about 9× the TCP retransmits. |
 | `busy_spread_pct` | 90 | CPU busy % at which RX hands off part of the receiving CPU's decryption, and crypto cursors moving on skip that CPU; 0 uses queue depth only. |
 | `cpu_busy` | read-only | Last sampled busy % per online CPU, as used by `busy_spread_pct`. |
-| `tx_stats_enable` | N | Count TX shard jobs, cross-flow bypasses, held jobs, timeout skips and the enqueue-to-send wait. Costs a clock read per job at enqueue. |
-| `tx_stats` | read-only | `jobs N bypassed N held N skipped N wait_us_log2 <21 counts>`; bucket i counts waits below 2^i µs. The send side reads the clock at most once per jiffy, so waits are approximate below 1 ms. |
+| `tx_stats_enable` | N | Count TX jobs, cross-flow bypasses, held jobs and enqueue-to-send wait. Costs a clock read per job at enqueue. |
+| `tx_stats` | read-only | `jobs N bypassed N held N wait_us_log2 <21 counts>`; approximate log₂ wait in µs, last bucket includes overflow. The worker samples once per jiffy per run. |
 
 Runtime-writable parameters are under `/sys/module/wireguard/parameters/`. Shard counts follow the online CPU count and are not configurable.
 
 ## Interoperability With Stock Peers
 
-The wire format, handshake, and netlink API are unchanged, and the stock `wg` tool configures this module. Stock peers interoperate with these notes:
+The wire format and handshake are unchanged, and the stock `wg` tool configures this module. Stock peers interoperate with these notes:
 
 - A stock peer sends from one UDP port, so its traffic uses a single RX shard here; transmit sharding toward it still applies.
 - Data from this module's extra source ports would make a stock peer follow the last port it heard from and reorder flows. The fallback described in the

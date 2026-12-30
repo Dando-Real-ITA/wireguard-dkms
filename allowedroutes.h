@@ -52,6 +52,12 @@ int wg_allowedroutes_remove_v6(struct allowedroutes *table, struct wg_peer *peer
 				       const struct in6_addr *src, u8 src_cidr,
 				       const struct in6_addr *dst, u8 dst_cidr,
 				       u8 action, struct mutex *lock);
+int wg_allowedroutes_stage(struct list_head *staged, int family,
+			   const void *src, u8 src_cidr, const void *dst,
+			   u8 dst_cidr, u8 action, bool delete);
+void wg_allowedroutes_discard(struct list_head *staged);
+void wg_allowedroutes_replace(struct allowedroutes *table, struct wg_peer *peer,
+			      struct list_head *staged, struct mutex *lock);
 void wg_allowedroutes_remove_by_peer(struct allowedroutes *table,
 				     struct wg_peer *peer, struct mutex *lock);
 bool wg_allowedroutes_check(struct wg_peer *peer, struct sk_buff *skb);
@@ -61,6 +67,7 @@ int wg_allowedroutes_read_rule(struct allowedroute *rule, u8 src[16], u8 *src_ci
 
 #ifdef DEBUG
 bool wg_allowedroutes_selftest(void);
+bool wg_allowedroutes_netlink_selftest(struct wg_peer *peer);
 #endif
 
 int __init wg_allowedroutes_slab_init(void);

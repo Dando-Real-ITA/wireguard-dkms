@@ -118,8 +118,19 @@ static int wg_stop(struct net_device *dev)
 	struct wg_peer *peer;
 	struct sk_buff *skb;
 
+	wg_socket_reinit(wg, NULL);
+	while ((skb = ptr_ring_consume_bh(&wg->handshake_queue.rings[0])) != NULL) {
+		atomic_dec(&wg->handshake_queue_len);
+		kfree_skb(skb);
+	}
+	/* A worker may still own a dequeued handshake. Finish it before
+	 * clearing session state, not after the next interface up.
+	 */
+	flush_workqueue(wg->handshake_receive_wq);
+	flush_workqueue(wg->handshake_send_wq);
 	mutex_lock(&wg->device_update_lock);
 	list_for_each_entry(peer, &wg->peer_list, peer_list) {
+		wg_socket_clear_peer_endpoint_src(peer);
 		wg_packet_purge_staged_packets(peer);
 		wg_timers_stop(peer);
 		wg_noise_handshake_clear(&peer->handshake);
@@ -127,10 +138,6 @@ static int wg_stop(struct net_device *dev)
 		wg_noise_reset_last_sent_handshake(&peer->last_sent_handshake);
 	}
 	mutex_unlock(&wg->device_update_lock);
-	while ((skb = ptr_ring_consume(&wg->handshake_queue.rings[0])) != NULL)
-		kfree_skb(skb);
-	atomic_set(&wg->handshake_queue_len, 0);
-	wg_socket_reinit(wg, NULL);
 	return 0;
 }
 
@@ -332,6 +339,7 @@ static int wg_newlink(struct net_device *dev,
 	mutex_init(&wg->socket_update_lock);
 	mutex_init(&wg->device_update_lock);
 	wg_allowedips_init(&wg->peer_allowedips);
+	wg_allowedroutes_init(&wg->peer_allowedroutes);
 	wg_cookie_checker_init(&wg->cookie_checker, wg);
 	INIT_LIST_HEAD(&wg->peer_list);
 	wg->device_update_gen = 1;

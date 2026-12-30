@@ -6,7 +6,7 @@
 #   T3 persistent keepalive 3 s, idle: keepalives every ~3 s; then interface down/up: they must resume.
 # Env: KO (wireguard.ko path or intree, default intree). Run as the normal user; needs socat on the remote.
 . "$(dirname "$0")/lib.sh"
-WG=${WG:-wg}; KO=${KO:-intree}; CAP=/tmp/timer-test.pcap; NFT=wgtimertest
+WG=${WG:-wg}; KO=${KO:-intree}; CAP=/tmp/timer-test.pcap; NFT=wgtimertest_$$
 SINK='sudo -n setsid timeout 180 socat -u UDP6-RECV:9999,so-bindtodevice=wgtest0 /dev/null >/dev/null 2>&1 < /dev/null & echo $! > /tmp/wgtest-sink.pid'
 SINK_STOP='[ -f /tmp/wgtest-sink.pid ] && sudo -n kill $(cat /tmp/wgtest-sink.pid) 2>/dev/null; sudo -n rm -f /tmp/wgtest-sink.pid'
 cleanup() {
@@ -17,7 +17,7 @@ cleanup() {
 	$RM "$SINK_STOP"; tunnel_down
 	sudo -A rm -f $CAP
 }
-trap cleanup EXIT
+trap tunnel_down EXIT
 set -e
 mark() { echo "$(date +%s.%N) MARK $*" | tee -a /tmp/timer-test.marks; }
 send() { # seconds: 50 pkt/s of 200 B one-way to the remote's sink
@@ -29,6 +29,7 @@ while time.time()<end: s.sendto(b'x'*200,a); time.sleep(0.02)"
 }
 rm -f /tmp/timer-test.marks
 tunnel_up "$KO"; PL=$REMOTE_PUBKEY
+trap cleanup EXIT
 $RM "$SINK"
 sudo -A tcpdump -i "$LOCAL_IFACE" -n -tt -U -w $CAP "udp and host $REMOTE_UNDERLAY" 2>/dev/null & TP=$!
 sleep 2

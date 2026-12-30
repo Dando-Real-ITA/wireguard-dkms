@@ -43,9 +43,7 @@ struct wg_tx_shard {
 	 */
 	u32 flows_seen;
 	struct work_struct work;
-	/* CPU of the in-order send worker: spread over shards and peers at
-	 * creation, moved off it while it is saturated; a lockless hint.
-	 */
+	/* Fixed send CPU, spread over shards and peers at creation. */
 	int cpu;
 	/* Encrypt CPU cursor for this shard's jobs; a lockless hint. */
 	int crypt_cpu;
@@ -106,7 +104,7 @@ struct wg_peer {
 	bool rx_shards_pending;
 	bool rx_shards_prepared;
 	bool rx_shards_failed;
-	atomic_t rx_active;
+	bool rx_active;
 	spinlock_t rx_endpoint_lock;
 	u64 rx_endpoint_keypair_id;
 	u64 rx_endpoint_counter;
@@ -167,7 +165,7 @@ static inline struct wg_peer *wg_peer_get(struct wg_peer *peer)
 void wg_peer_put(struct wg_peer *peer);
 void wg_peer_remove(struct wg_peer *peer);
 void wg_peer_remove_all(struct wg_device *wg);
-void wg_peer_rx_shards_maybe_enable(struct wg_peer *peer);
+void wg_peer_rx_batch_done(struct wg_peer *peer);
 
 int wg_peer_init(void);
 void wg_peer_uninit(void);

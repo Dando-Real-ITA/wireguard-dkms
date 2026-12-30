@@ -25,9 +25,10 @@ delta() {
 		awk '{n=NF/2; for(i=1;i<=n;i++) printf "%d:%d ", i-1, $i-$(i+n)}')"
 	echo "   wg rx_dropped: $(( $(cat $OUT/wgd.1) - $(cat $OUT/wgd.0) ))"
 }
-trap 'set +e; $RM "$SRV_STOP; sudo -n rm -f /tmp/wgtest-perf.data /tmp/wgtest-mp /tmp/wgtest-ns"; tunnel_down' EXIT
+trap tunnel_down EXIT
 tunnel_up "$KO" || exit 1
-$RM "$SRV_START"
+trap 'set +e; $RM "$SRV_STOP; sudo -n rm -f /tmp/wgtest-perf.data /tmp/wgtest-mp /tmp/wgtest-ns"; tunnel_down' EXIT
+$RM "$SRV_START" || exit 1
 echo "local $(cat /sys/module/wireguard/version) remote $($RM cat /sys/module/wireguard/version); $IFACE: $(ethtool -l $IFACE | awk '/Combined/{c=$2} END{print c}') queues"
 for P in ${*:-1 4 8}; do
 	echo "=== remote -> here, TCP P=$P, ${T}s"

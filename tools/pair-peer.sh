@@ -31,12 +31,14 @@ setup)
 	peer_ip=$4
 	ss -Huln "sport = :$PORT" | grep -q . && { echo "port $PORT busy; refusing"; exit 1; }
 	ip netns list | grep -qw "$NS" && { echo "netns $NS exists; refusing"; exit 1; }
-	trap 'echo "setup failed"; teardown' ERR
 	ip netns add "$NS"
+	trap 'echo "setup failed"; teardown' ERR
 	ip link add "$IF" type wireguard
+	trap 'ip link del "$IF"; teardown' ERR
 	wg set "$IF" private-key "$KEY" listen-port "$PORT" \
 		peer "$3" endpoint "[$peer_ip]:$PORT" allowed-ips fd00:77::/64
 	ip link set "$IF" netns "$NS"
+	trap 'echo "setup failed"; teardown' ERR
 	ip -n "$NS" link set lo up
 	ip -n "$NS" addr add "fd00:77::$2/64" dev "$IF" nodad
 	ip -n "$NS" link set "$IF" up

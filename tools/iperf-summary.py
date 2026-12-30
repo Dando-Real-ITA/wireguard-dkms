@@ -8,14 +8,16 @@ try:
     # iperf3 may print warnings (e.g. UDP block size > TCP MSS) before the JSON.
     d = json.loads(raw[raw.index("{"):])
 except ValueError:
-    print(f"{label:<34} invalid json"); sys.exit()
+    sys.exit(f"{label:<34} invalid json")
 if "error" in d:
-    print(f"{label:<34} error: {d['error']}"); sys.exit()
+    sys.exit(f"{label:<34} error: {d['error']}")
 e = d["end"]
 if d["start"]["test_start"]["protocol"] == "UDP":
-    s = e.get("sum_sent", e.get("sum", {})); r = e.get("sum_received", e.get("sum", {}))
+    s = e.get("sum_sent")
+    r = e.get("sum_received") or e["sum"]
+    sent = f"{s['bits_per_second']/1e9:5.2f}" if s else "  n/a"
     c = e.get("cpu_utilization_percent", {})
-    print(f"{label:<34} sent {s.get('bits_per_second', 0)/1e9:5.2f}  recv {r.get('bits_per_second', 0)/1e9:5.2f} Gbit/s  "
+    print(f"{label:<34} sent {sent}  recv {r['bits_per_second']/1e9:5.2f} Gbit/s  "
           f"lost {r.get('lost_packets', 0):>8}/{r.get('packets', 0):<8} ({r.get('lost_percent', 0):5.2f}%)  "
           f"cpu local {c.get('host_total', 0):5.1f}% remote {c.get('remote_total', 0):5.1f}%")
     sys.exit()

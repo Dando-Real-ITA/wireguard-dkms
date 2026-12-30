@@ -5,19 +5,21 @@
 # driver) is the per-packet cost that outer UDP GSO would amortize; "outer rx" is its receive-side counterpart (UDP GRO).
 # usage: flow-profile.sh <ko|intree> [case...]    (normal user, uses sudo -A)
 #   cases: tcp udp (this host sends), tcp-r udp-r (remote sends); default: tcp tcp-r udp udp-r
-# env: BUSY_SPREAD_PCT (busy_spread_pct of the local module), T (20 s), P (1 stream), UDP_LEN (1300 B payload), UDP_RATE (iperf3 -b, 0 = unpaced), OUT (/tmp/flowprof), TOP (12 symbols per hot CPU)
+# env: BUSY_SPREAD_PCT (busy_spread_pct of the local module), T (20 s), P (1 stream), UDP_LEN (1300 B payload), UDP_RATE (iperf3 -b per stream; default keeps the total at UDP_WIRE_MBIT=9500 on the wire, 0 = unpaced), OUT (/tmp/flowprof), TOP (12 symbols per hot CPU)
 . "$(dirname "$0")/lib.sh"
 KO=${1:?usage: flow-profile.sh <ko|intree> [case...]}; shift
 T=${T:-20}; [ "$T" -ge 14 ] || { echo "T must be >= 14 (the sample window ends 12 s into each run)" >&2; exit 1; }
-P=${P:-1}; UDP_LEN=${UDP_LEN:-1300}; UDP_RATE=${UDP_RATE:-0}; TOP=${TOP:-12}
+P=${P:-1}; UDP_LEN=${UDP_LEN:-1300}; TOP=${TOP:-12}
+UDP_RATE=${UDP_RATE:-$(udp_rate "$P" "$UDP_LEN")} || exit 1
 OUT=${OUT:-/tmp/flowprof}; mkdir -p "$OUT"
 STATS=/sys/module/wireguard/parameters/tx_stats
 
-trap 'set +e; $RM "$SRV_STOP; sudo -n rm -f /tmp/wgtest-perf.data /tmp/wgtest-mp"; tunnel_down' EXIT
+trap tunnel_down EXIT
 tunnel_up "$KO" || exit 1
+trap 'set +e; $RM "$SRV_STOP; sudo -n rm -f /tmp/wgtest-perf.data /tmp/wgtest-mp"; tunnel_down' EXIT
 [ -e ${STATS}_enable ] && echo Y | sudo -A tee ${STATS}_enable >/dev/null
 [ -n "${BUSY_SPREAD_PCT:-}" ] && echo "$BUSY_SPREAD_PCT" | sudo -A tee /sys/module/wireguard/parameters/busy_spread_pct >/dev/null
-$RM "$SRV_START"
+$RM "$SRV_START" || exit 1
 echo "local $(cat /sys/module/wireguard/version) remote $($RM cat /sys/module/wireguard/version); P=$P T=${T}s"
 for c in ${*:-tcp tcp-r udp udp-r}; do
 	case $c in
@@ -45,19 +47,22 @@ for c in ${*:-tcp tcp-r udp udp-r}; do
 	$RM "sudo -n perf report -i /tmp/wgtest-perf.data --no-children --sort cpu,sym --stdio -g none 2>/dev/null | grep -E '^ +[0-9]'; \
 		sudo -n rm -f /tmp/wgtest-perf.data" > $OUT/perf.remote.$c
 	$RM "cat /tmp/wgtest-mp" > $OUT/mpstat.remote.$c
-	wait $IP
-	python3 - "$OUT" "$c" "$TOP" <<'EOF'
+	wait "$IP" || { cat "$OUT/iperf.$c.err" >&2; exit 1; }
+	python3 - "$OUT" "$c" "$TOP" <<'EOF' || exit 1
 import json, re, sys
 out, case, top = sys.argv[1], sys.argv[2], int(sys.argv[3])
 e = json.load(open(f"{out}/iperf.{case}.json"))["end"]
 if case.startswith("udp"):
 	s = e.get("sum_received") or e["sum"]
-	lost = e["sum"].get("lost_percent", 0)
+	lost = s["lost_percent"]
 	print("   throughput %.2f Gbit/s received, %.2f%% lost" % (s["bits_per_second"] / 1e9, lost))
 else:
 	print("   throughput %.2f Gbit/s, sender retrans %s" % (e["sum_received"]["bits_per_second"] / 1e9, e["sum_sent"].get("retransmits")))
 
 CATS = [
+	("idle", r"^(intel_idle|acpi_idle|poll_idle|default_idle|cpu_idle|do_idle|mwait|native_safe_halt|pv_native_safe_halt|cpuidle_enter)"),
+	("inner stack+copy", r"^_*tcp[46]?_"),
+	("wg queue/order", r"^wg_(packet_rx|xmit)"),
 	("crypto", r"chacha|poly1305|blake2|curve25519|(en|de)crypt_packet"),
 	("outer xmit", r"wg_packet_create_data_done|wg_socket_send|^send[46]$|udp_tunnel|ip6?_(finish_)?output|ip6_xmit|ip_local_out|ip6?_local_out"
 		r"|__ip6?_finish_output|neigh|dev_queue_xmit|dev_hard_start_xmit|sch_direct_xmit|__qdisc_run|validate_xmit|_xmit_frame|_xmit$|udp6?_send_skb"
@@ -72,7 +77,6 @@ CATS = [
 	("lock/atomic", r"spin_|_raw_|queued_spin|mutex|rwsem|cmpxchg|atomic"),
 	("sched/irq", r"schedule|__schedule|finish_task|enqueue_task|dequeue_task|try_to_wake|ttwu|irq|softirq|__do_softirq|handle_|process_one_work|worker_thread"
 		r"|kthread|queue_work|__queue_work|smp_call|native_|apic|hrtimer|tick|cpuidle|rcu"),
-	("idle", r"^(intel_idle|acpi_idle|poll_idle|default_idle|cpu_idle|do_idle|mwait|native_safe_halt|pv_native_safe_halt|cpuidle_enter)"),
 ]
 def cat(sym):
 	for name, rx in CATS:
@@ -112,12 +116,10 @@ for host in ("local", "remote"):
 		syms = sorted(((p, s) for s, p in cpu[c].items() if cat(s) != "idle"), reverse=True)[:top]
 		n = sum(p for s, p in cpu[c].items() if cat(s) != "idle") or 1
 		print("       " + ", ".join("%s %.0f%% [%s]" % (s, 100 * p / n, cat(s)) for p, s in syms))
-	try:
-		a = open(f"{out}/txs.{host}.0").read().split(); b = open(f"{out}/txs.{host}.1").read().split()
-		d = [int(y) - int(x) for x, y in zip(a[1:8:2], b[1:8:2])]
-		print("     tx_stats over the sample: jobs %d bypassed %d held %d skipped %d" % tuple(d))
-	except (OSError, ValueError, IndexError, TypeError):
-		pass
+	a = open(f"{out}/txs.{host}.0").read().split(); b = open(f"{out}/txs.{host}.1").read().split()
+	if a and b:
+		d = [int(y) - int(x) for x, y in zip(a[1:6:2], b[1:6:2])]
+		print("     tx_stats over the sample: jobs %d bypassed %d held %d" % tuple(d))
 EOF
 	sleep 2
 done

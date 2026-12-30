@@ -42,14 +42,14 @@ static bool allowedroute_match(const struct allowedroute *rule, int family,
 	       prefix_match(dst, rule->dst, rule->dst_cidr, size);
 }
 
-static int add(struct allowedroutes *table, struct wg_peer *peer,
+static int add(struct allowedroutes *table, struct list_head *rules,
 	       int family, const void *src, u8 src_cidr, const void *dst,
 	       u8 dst_cidr, u8 action)
 {
 	struct allowedroute *rule;
 	u8 size;
 
-	if (!peer || !valid_action(action))
+	if (!rules || !valid_action(action))
 		return -EINVAL;
 	if (family == AF_INET) {
 		if (src_cidr > 32 || dst_cidr > 32)
@@ -74,19 +74,20 @@ static int add(struct allowedroutes *table, struct wg_peer *peer,
 	rule->action = action;
 	memcpy(rule->src, src, size);
 	memcpy(rule->dst, dst, size);
-	list_add_tail_rcu(&rule->peer_list, &peer->allowedroutes_list);
-	++table->seq;
+	list_add_tail_rcu(&rule->peer_list, rules);
+	if (table)
+		++table->seq;
 	return 0;
 }
 
-static int remove(struct allowedroutes *table, struct wg_peer *peer,
+static int remove(struct allowedroutes *table, struct list_head *rules,
 		  int family, const void *src, u8 src_cidr, const void *dst,
 		  u8 dst_cidr, u8 action)
 {
 	struct allowedroute *rule;
 	u8 size;
 
-	if (!peer || !valid_action(action))
+	if (!rules || !valid_action(action))
 		return -EINVAL;
 	if (family == AF_INET) {
 		if (src_cidr > 32 || dst_cidr > 32)
@@ -100,16 +101,21 @@ static int remove(struct allowedroutes *table, struct wg_peer *peer,
 		return -EINVAL;
 	}
 
-	list_for_each_entry(rule, &peer->allowedroutes_list, peer_list) {
+	list_for_each_entry(rule, rules, peer_list) {
 		if (rule->src_family != family || rule->dst_family != family ||
 		    rule->src_cidr != src_cidr || rule->dst_cidr != dst_cidr ||
 		    rule->action != action)
 			continue;
 		if (memcmp(rule->src, src, size) || memcmp(rule->dst, dst, size))
 			continue;
-		list_del_rcu(&rule->peer_list);
-		kfree_rcu(rule, rcu);
-		++table->seq;
+		if (table) {
+			list_del_rcu(&rule->peer_list);
+			kfree_rcu(rule, rcu);
+			++table->seq;
+		} else {
+			list_del(&rule->peer_list);
+			kmem_cache_free(allowedroute_cache, rule);
+		}
 		break;
 	}
 	return 0;
@@ -131,7 +137,8 @@ int wg_allowedroutes_insert_v4(struct allowedroutes *table, struct wg_peer *peer
 				       u8 action, struct mutex *lock)
 {
 	lockdep_assert_held(lock);
-	return add(table, peer, AF_INET, src, src_cidr, dst, dst_cidr, action);
+	return add(table, peer ? &peer->allowedroutes_list : NULL, AF_INET,
+		   src, src_cidr, dst, dst_cidr, action);
 }
 
 int wg_allowedroutes_insert_v6(struct allowedroutes *table, struct wg_peer *peer,
@@ -140,7 +147,8 @@ int wg_allowedroutes_insert_v6(struct allowedroutes *table, struct wg_peer *peer
 				       u8 action, struct mutex *lock)
 {
 	lockdep_assert_held(lock);
-	return add(table, peer, AF_INET6, src, src_cidr, dst, dst_cidr, action);
+	return add(table, peer ? &peer->allowedroutes_list : NULL, AF_INET6,
+		   src, src_cidr, dst, dst_cidr, action);
 }
 
 int wg_allowedroutes_remove_v4(struct allowedroutes *table, struct wg_peer *peer,
@@ -149,7 +157,8 @@ int wg_allowedroutes_remove_v4(struct allowedroutes *table, struct wg_peer *peer
 				       u8 action, struct mutex *lock)
 {
 	lockdep_assert_held(lock);
-	return remove(table, peer, AF_INET, src, src_cidr, dst, dst_cidr, action);
+	return remove(table, peer ? &peer->allowedroutes_list : NULL, AF_INET,
+		      src, src_cidr, dst, dst_cidr, action);
 }
 
 int wg_allowedroutes_remove_v6(struct allowedroutes *table, struct wg_peer *peer,
@@ -158,40 +167,82 @@ int wg_allowedroutes_remove_v6(struct allowedroutes *table, struct wg_peer *peer
 				       u8 action, struct mutex *lock)
 {
 	lockdep_assert_held(lock);
-	return remove(table, peer, AF_INET6, src, src_cidr, dst, dst_cidr, action);
+	return remove(table, peer ? &peer->allowedroutes_list : NULL, AF_INET6,
+		      src, src_cidr, dst, dst_cidr, action);
+}
+
+int wg_allowedroutes_stage(struct list_head *staged, int family,
+			   const void *src, u8 src_cidr, const void *dst,
+			   u8 dst_cidr, u8 action, bool delete)
+{
+	/* Private lists have no readers or live table generation. */
+	if (delete)
+		return remove(NULL, staged, family, src, src_cidr, dst, dst_cidr, action);
+	return add(NULL, staged, family, src, src_cidr, dst, dst_cidr, action);
+}
+
+void wg_allowedroutes_discard(struct list_head *staged)
+{
+	struct allowedroute *rule, *tmp;
+
+	list_for_each_entry_safe(rule, tmp, staged, peer_list) {
+		list_del(&rule->peer_list);
+		kmem_cache_free(allowedroute_cache, rule);
+	}
+}
+
+void wg_allowedroutes_replace(struct allowedroutes *table, struct wg_peer *peer,
+			      struct list_head *staged, struct mutex *lock)
+{
+	struct list_head *head = &peer->allowedroutes_list;
+	struct list_head *old, *first = head;
+
+	lockdep_assert_held(lock);
+	old = head->next;
+	/* Readers only follow next. Both chains terminate at the permanent
+	 * peer head; never redirect an old reader through the staging head.
+	 */
+	if (!list_empty(staged)) {
+		first = staged->next;
+		first->prev = head;
+		staged->prev->next = head;
+		head->prev = staged->prev;
+		INIT_LIST_HEAD(staged);
+	} else if (old != head) {
+		head->prev = head;
+	} else {
+		return;
+	}
+	rcu_assign_pointer(list_next_rcu(head), first);
+	++table->seq;
+
+	while (old != head) {
+		struct allowedroute *rule = list_entry(old, struct allowedroute, peer_list);
+
+		old = old->next;
+		kfree_rcu(rule, rcu);
+	}
 }
 
 void wg_allowedroutes_remove_by_peer(struct allowedroutes *table,
 				     struct wg_peer *peer, struct mutex *lock)
 {
-	struct allowedroute *rule, *tmp;
+	LIST_HEAD(empty);
 
-	lockdep_assert_held(lock);
-	list_for_each_entry_safe(rule, tmp, &peer->allowedroutes_list, peer_list) {
-		list_del_rcu(&rule->peer_list);
-		kfree_rcu(rule, rcu);
-		++table->seq;
-	}
+	wg_allowedroutes_replace(table, peer, &empty, lock);
 }
 
 /* Returns -1 when no rule matches, otherwise the first matching rule's
  * decision (1 allow, 0 deny).
  */
-static int allowedroutes_decide(struct wg_peer *peer, int family, const u8 *src,
-				const u8 *dst, u8 size)
+static int allowedroutes_decide(struct wg_peer *peer, struct allowedroute *rule,
+				int family, const u8 *src, const u8 *dst, u8 size)
 {
-	struct allowedroute *rule;
-	int decision = -1;
-
-	rcu_read_lock_bh();
-	list_for_each_entry_rcu(rule, &peer->allowedroutes_list, peer_list) {
-		if (!allowedroute_match(rule, family, src, dst, size))
-			continue;
-		decision = rule->action == WG_ALLOWEDROUTE_ACTION_ALLOW;
-		break;
+	list_for_each_entry_from_rcu(rule, &peer->allowedroutes_list, peer_list) {
+		if (allowedroute_match(rule, family, src, dst, size))
+			return rule->action == WG_ALLOWEDROUTE_ACTION_ALLOW;
 	}
-	rcu_read_unlock_bh();
-	return decision;
+	return -1;
 }
 
 /* For an ICMP or ICMPv6 error, finds the offset of the quoted packet's IP
@@ -232,7 +283,8 @@ static int allowedroutes_icmp_error_quote(struct sk_buff *skb, int family)
 	return offset + 8;
 }
 
-bool wg_allowedroutes_check(struct wg_peer *peer, struct sk_buff *skb)
+static bool check_rules(struct wg_peer *peer, struct allowedroute *first,
+			struct sk_buff *skb)
 {
 	union {
 		struct iphdr v4;
@@ -242,8 +294,6 @@ bool wg_allowedroutes_check(struct wg_peer *peer, struct sk_buff *skb)
 	int family, decision, offset;
 	u8 size;
 
-	if (list_empty(&peer->allowedroutes_list))
-		return true;
 	if (skb->protocol == htons(ETH_P_IP)) {
 		family = AF_INET;
 		src = (const u8 *)&ip_hdr(skb)->saddr;
@@ -258,7 +308,7 @@ bool wg_allowedroutes_check(struct wg_peer *peer, struct sk_buff *skb)
 		return false;
 	}
 
-	decision = allowedroutes_decide(peer, family, src, dst, size);
+	decision = allowedroutes_decide(peer, first, family, src, dst, size);
 	if (decision >= 0)
 		return decision;
 
@@ -287,7 +337,24 @@ bool wg_allowedroutes_check(struct wg_peer *peer, struct sk_buff *skb)
 	}
 	if (memcmp(qsrc, dst, size))
 		return false;
-	return allowedroutes_decide(peer, family, qdst, qsrc, size) == 1;
+	return allowedroutes_decide(peer, first, family, qdst, qsrc, size) == 1;
+}
+
+bool wg_allowedroutes_check(struct wg_peer *peer, struct sk_buff *skb)
+{
+	struct allowedroute *first;
+	bool allowed;
+
+	if (list_empty(&peer->allowedroutes_list))
+		return true;
+
+	/* Use the same chain for the outer packet and any quoted flow. */
+	rcu_read_lock_bh();
+	first = list_first_or_null_rcu(&peer->allowedroutes_list,
+				       struct allowedroute, peer_list);
+	allowed = !first || check_rules(peer, first, skb);
+	rcu_read_unlock_bh();
+	return allowed;
 }
 
 int wg_allowedroutes_read_rule(struct allowedroute *rule, u8 src[16], u8 *src_cidr,

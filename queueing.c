@@ -67,7 +67,7 @@ out:
 	return busy;
 }
 
-struct multicore_worker __percpu *
+static struct multicore_worker __percpu *
 wg_packet_percpu_multicore_worker_alloc(work_func_t function, void *ptr)
 {
 	int cpu, i;
@@ -134,6 +134,15 @@ unsigned int wg_packet_consume_batch_bh(struct ptr_ring *ring,
 }
 
 #ifdef DEBUG
+static struct sk_buff *__init wg_prev_queue_dequeue(struct prev_queue *queue)
+{
+	struct sk_buff *skb = wg_prev_queue_take(queue);
+
+	if (skb)
+		wg_prev_queue_uncount(queue, skb);
+	return skb;
+}
+
 static bool __init wg_prev_queue_shared_count_selftest(void)
 {
 	struct prev_queue queues[2];
@@ -592,15 +601,6 @@ struct sk_buff *wg_prev_queue_cursor_unlink(struct prev_queue *queue,
 		queue->tail = cur->next;
 	cur->entry = cur->next;
 	wg_prev_queue_cursor_settle(queue, cur);
-	return skb;
-}
-
-struct sk_buff *wg_prev_queue_dequeue(struct prev_queue *queue)
-{
-	struct sk_buff *skb = wg_prev_queue_take(queue);
-
-	if (skb)
-		wg_prev_queue_uncount(queue, skb);
 	return skb;
 }
 

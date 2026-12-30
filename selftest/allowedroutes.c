@@ -113,6 +113,46 @@ static __init bool expect_check(struct wg_peer *peer, struct sk_buff *skb,
 	return ok;
 }
 
+static __init bool replacement_test(struct allowedroutes *table, struct wg_peer *peer,
+				    struct sk_buff *skb, struct mutex *lock)
+{
+	const struct in_addr any = { };
+	const struct in_addr src = { .s_addr = ip_hdr(skb)->saddr };
+	const struct in_addr dst = { .s_addr = ip_hdr(skb)->daddr };
+	struct allowedroute *first;
+	LIST_HEAD(staged);
+	bool old_allowed;
+
+	if (wg_allowedroutes_insert_v4(table, peer, &any, 32, &any, 32,
+				       WG_ALLOWEDROUTE_ACTION_DENY, lock) ||
+	    wg_allowedroutes_insert_v4(table, peer, &src, 32, &dst, 32,
+				       WG_ALLOWEDROUTE_ACTION_ALLOW, lock) ||
+	    wg_allowedroutes_stage(&staged, AF_INET, &any, 0, &any, 0,
+				   WG_ALLOWEDROUTE_ACTION_ALLOW, false) ||
+	    wg_allowedroutes_stage(&staged, AF_INET, &src, 32, &dst, 32,
+				   WG_ALLOWEDROUTE_ACTION_DENY, false) ||
+	    wg_allowedroutes_stage(&staged, AF_INET, &any, 0, &any, 0,
+				   WG_ALLOWEDROUTE_ACTION_ALLOW, true) ||
+	    wg_allowedroutes_stage(&staged, AF_INET, &any, 0, &any, 0,
+				   WG_ALLOWEDROUTE_ACTION_ALLOW, false)) {
+		wg_allowedroutes_discard(&staged);
+		return false;
+	}
+
+	/* A reader already on the old chain must still reach its second rule. */
+	rcu_read_lock_bh();
+	first = list_first_or_null_rcu(&peer->allowedroutes_list,
+				       struct allowedroute, peer_list);
+	wg_allowedroutes_replace(table, peer, &staged, lock);
+	old_allowed = first && check_rules(peer, first, skb);
+	rcu_read_unlock_bh();
+	if (!old_allowed || wg_allowedroutes_check(peer, skb))
+		return false;
+
+	wg_allowedroutes_replace(table, peer, &staged, lock);
+	return wg_allowedroutes_check(peer, skb);
+}
+
 /* Local host L sent to remote workload R behind the peer; router X on the
  * inner path returns an error. Only the R -> L direction is allowed.
  */
@@ -299,6 +339,14 @@ bool __init wg_allowedroutes_selftest(void)
 		goto out;
 	}
 
+	if (!replacement_test(&table, peer, skb4, &lock)) {
+		pr_err("allowedroutes self-test replacement: FAIL\n");
+		goto out;
+	}
+	if (!wg_allowedroutes_netlink_selftest(peer)) {
+		pr_err("allowedroutes self-test netlink replacement/dump: FAIL\n");
+		goto out;
+	}
 	if (!wg_allowedroutes_icmp_selftest(&table, peer, &lock))
 		goto out;
 

@@ -324,6 +324,10 @@ func gbps(b uint64, d time.Duration) float64 {
 }
 
 func client() {
+	if *fStreams <= 0 || *fDuration <= 0 || *fChunk <= 0 {
+		fmt.Fprintln(os.Stderr, "streams, duration and chunk must be positive")
+		os.Exit(2)
+	}
 	rsize, prefill := parseSize(*fRing), parseSize(*fPrefill)
 	prefill = min(prefill, rsize)
 	seed := make([]byte, 16)
@@ -425,6 +429,9 @@ loop:
 		status := "ok"
 		if s.err != nil {
 			status = s.err.Error()
+		} else if sent == 0 {
+			status = "NO DATA"
+			failed = append(failed, fmt.Sprintf("stream %d: %s", s.id, status))
 		} else if ver != sent {
 			status = fmt.Sprintf("MISSING %d bytes", sent-ver)
 			failed = append(failed, fmt.Sprintf("stream %d: %s", s.id, status))

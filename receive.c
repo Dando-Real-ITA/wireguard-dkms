@@ -12,7 +12,6 @@
 #include "socket.h"
 
 #include <linux/ip.h>
-#include <linux/moduleparam.h>
 #include <linux/ipv6.h>
 #include <linux/slab.h>
 #include <linux/udp.h>
@@ -504,11 +503,6 @@ packet_processed:
  */
 #define WG_RX_SCAN_LOOKAHEAD 64
 
-static bool rx_unordered;
-module_param(rx_unordered, bool, 0644);
-MODULE_PARM_DESC(rx_unordered,
-		 "Experimental: deliver decrypted packets without waiting for earlier packets of their flow");
-
 /* The stock replay bitmap is exact in any validation order, so shards can
  * validate concurrently. A packet left more than a window behind by other
  * shards is rejected as too old, as it would be if it had arrived that late.
@@ -539,7 +533,7 @@ static unsigned int wg_packet_rx_dequeue_ready(struct wg_peer *peer,
 	struct sk_buff *skb;
 	struct noise_keypair *keypair = NULL;
 	enum packet_state state;
-	bool single_shard, unordered = READ_ONCE(rx_unordered);
+	bool single_shard;
 
 	if (!limit)
 		return 0;
@@ -565,8 +559,6 @@ retry:
 			break;
 		}
 		if (state == PACKET_STATE_UNCRYPTED) {
-			if (unordered)
-				continue;
 			for (i = 0; i < blocked_count; ++i) {
 				if (blocked_hashes[i] == PACKET_CB(skb)->rx_flow_hash)
 					break;
@@ -617,14 +609,14 @@ retry:
 	}
 
 	spin_lock(&shard->queue.lock);
-	for (i = 0; i < batch_count; ++i) {
+	for (i = 0; i < batch_count; ++i)
 		__skb_unlink(batch[i], &shard->queue);
-		atomic_dec(&shard->queue_count);
-		atomic_inc(&peer->rx_active);
-	}
+	atomic_sub(batch_count, &shard->queue_count);
 	spin_unlock(&shard->queue.lock);
-	if (single_shard)
+	if (single_shard) {
+		peer->rx_active = true;
 		spin_unlock_bh(&peer->rx_queue_lock);
+	}
 	return batch_count;
 }
 
@@ -668,7 +660,6 @@ bool __init wg_packet_rx_selftest(void)
 
 	peer->rx_shard_count = 1;
 	peer->rx_shard0.peer = peer;
-	atomic_set(&peer->rx_active, 0);
 	spin_lock_init(&keypair->receiving_counter.lock);
 
 	/* A candidate far ahead of a still-queued older packet is accepted, and
@@ -721,7 +712,7 @@ bool __init wg_packet_rx_selftest(void)
 	    !counter_valid[0] ||
 	    atomic_read(&peer->rx_shard0.queue_count) != 2)
 		goto out;
-	atomic_dec(&peer->rx_active);
+	wg_peer_rx_batch_done(peer);
 	dev_kfree_skb(batch[0]);
 	batch_count = 0;
 	if (wg_packet_rx_dequeue_ready(peer, &peer->rx_shard0, batch,
@@ -737,11 +728,14 @@ bool __init wg_packet_rx_selftest(void)
 	    !counter_valid[1] ||
 	    atomic_read(&peer->rx_shard0.queue_count))
 		goto out;
-	for (i = 0; i < batch_count; ++i) {
-		atomic_dec(&peer->rx_active);
+	for (i = 0; i < batch_count; ++i)
 		dev_kfree_skb(batch[i]);
-	}
 	batch_count = 0;
+	peer->rx_shards_prepared = true;
+	peer->rx_shard_target_count = 2;
+	wg_peer_rx_batch_done(peer);
+	if (peer->rx_shard_count != 2)
+		goto out;
 	success = true;
 	goto out;
 
@@ -825,8 +819,6 @@ int wg_packet_rx_poll(struct napi_struct *napi, int budget)
 			free = false;
 
 next:
-			atomic_dec(&peer->rx_active);
-			wg_peer_rx_shards_maybe_enable(peer);
 			wg_noise_keypair_put(keypair, false);
 			wg_peer_put(peer);
 			if (unlikely(free))
@@ -834,6 +826,8 @@ next:
 
 			++work_done;
 		}
+		if (unlikely(READ_ONCE(peer->rx_shard_count) == 1))
+			wg_peer_rx_batch_done(peer);
 	}
 
 	if (work_done < budget)
@@ -891,8 +885,6 @@ static void wg_packet_consume_data(struct wg_device *wg, struct sk_buff *skb)
 	if (unlikely(READ_ONCE(peer->is_dead)))
 		goto err;
 
-	PACKET_CB(skb)->nonce =
-		le64_to_cpu(((struct message_data *)skb->data)->counter);
 	ret = wg_queue_enqueue_per_device_and_rx_peer(&wg->decrypt_queue, peer, skb,
 						      wg->packet_crypt_wq);
 	if (unlikely(ret == -EPIPE)) {

@@ -204,8 +204,6 @@ get_peer(struct wg_peer *peer, struct sk_buff *skb, struct dump_ctx *ctx)
 		allowedips_node =
 			list_first_entry_or_null(&peer->allowedips_list,
 					struct allowedips_node, peer_list);
-		allowedroute = list_first_entry_or_null(&peer->allowedroutes_list,
-					       struct allowedroute, peer_list);
 	}
 	if (!allowedips_node)
 		goto no_allowedips;
@@ -233,6 +231,10 @@ get_peer(struct wg_peer *peer, struct sk_buff *skb, struct dump_ctx *ctx)
 	}
 	nla_nest_end(skb, allowedips_nest);
 no_allowedips:
+	/* AllowedIPs may have spanned several messages before reaching here. */
+	if (!allowedroute)
+		allowedroute = list_first_entry_or_null(&peer->allowedroutes_list,
+						       struct allowedroute, peer_list);
 	if (!allowedroute)
 		goto no_allowedroutes;
 	if (!ctx->allowedroutes_seq)
@@ -242,7 +244,7 @@ no_allowedips:
 
 	allowedroutes_nest = nla_nest_start(skb, WGPEER_A_ALLOWEDROUTES);
 	if (!allowedroutes_nest)
-		goto err;
+		goto routes_full;
 
 	list_for_each_entry_from(allowedroute, &peer->allowedroutes_list, peer_list) {
 		u8 action, src_cidr, dst_cidr;
@@ -256,10 +258,7 @@ no_allowedips:
 		if (get_allowedroute(skb, src, src_cidr, src_family, dst,
 				     dst_cidr, dst_family, action)) {
 			nla_nest_end(skb, allowedroutes_nest);
-			nla_nest_end(skb, peer_nest);
-			ctx->next_allowedip = NULL;
-			ctx->next_allowedroute = allowedroute;
-			return -EMSGSIZE;
+			goto routes_full;
 		}
 	}
 	nla_nest_end(skb, allowedroutes_nest);
@@ -270,6 +269,11 @@ no_allowedroutes:
 	ctx->allowedips_seq = 0;
 	ctx->allowedroutes_seq = 0;
 	return 0;
+routes_full:
+	nla_nest_end(skb, peer_nest);
+	ctx->next_allowedip = NULL;
+	ctx->next_allowedroute = allowedroute;
+	return -EMSGSIZE;
 err:
 	nla_nest_cancel(skb, peer_nest);
 	return -EMSGSIZE;
@@ -393,16 +397,21 @@ int wg_get_device_done(struct netlink_callback *cb)
 static int set_port(struct wg_device *wg, u16 port)
 {
 	struct wg_peer *peer;
+	int ret;
 
 	if (wg->incoming_port == port)
 		return 0;
+	if (netif_running(wg->dev)) {
+		ret = wg_socket_init(wg, port);
+		if (ret)
+			return ret;
+	} else {
+		wg->incoming_port = port;
+	}
+	/* Only reset after the old sockets can no longer fill the caches. */
 	list_for_each_entry(peer, &wg->peer_list, peer_list)
 		wg_socket_clear_peer_endpoint_src(peer);
-	if (!netif_running(wg->dev)) {
-		wg->incoming_port = port;
-		return 0;
-	}
-	return wg_socket_init(wg, port);
+	return 0;
 }
 
 static int set_allowedip(struct wg_peer *peer, struct nlattr **attrs)
@@ -445,9 +454,13 @@ static int set_allowedip(struct wg_peer *peer, struct nlattr **attrs)
 	return ret;
 }
 
-static int set_allowedroute(struct wg_peer *peer, struct nlattr **attrs)
+static int set_allowedroute(struct wg_peer *peer, struct nlattr **attrs,
+			    struct list_head *staged)
 {
-	int ret = -EINVAL;
+	struct allowedroutes *table = &peer->device->peer_allowedroutes;
+	struct mutex *lock = &peer->device->device_update_lock;
+	const void *src, *dst;
+	size_t size;
 	u32 flags = 0;
 	u16 src_family, dst_family;
 	u8 src_cidr, dst_cidr;
@@ -459,7 +472,7 @@ static int set_allowedroute(struct wg_peer *peer, struct nlattr **attrs)
 	    !attrs[WGALLOWEDROUTE_A_DST_FAMILY] ||
 	    !attrs[WGALLOWEDROUTE_A_DST_IPADDR] ||
 	    !attrs[WGALLOWEDROUTE_A_DST_CIDR_MASK])
-		return ret;
+		return -EINVAL;
 	src_family = nla_get_u16(attrs[WGALLOWEDROUTE_A_SRC_FAMILY]);
 	dst_family = nla_get_u16(attrs[WGALLOWEDROUTE_A_DST_FAMILY]);
 	src_cidr = nla_get_u8(attrs[WGALLOWEDROUTE_A_SRC_CIDR_MASK]);
@@ -468,39 +481,148 @@ static int set_allowedroute(struct wg_peer *peer, struct nlattr **attrs)
 		action = nla_get_u8(attrs[WGALLOWEDROUTE_A_ACTION]);
 	if (attrs[WGALLOWEDROUTE_A_FLAGS])
 		flags = nla_get_u32(attrs[WGALLOWEDROUTE_A_FLAGS]);
-	if (src_family != dst_family)
-		return ret;
+	if (src_family != dst_family ||
+	    (src_family != AF_INET && src_family != AF_INET6))
+		return -EINVAL;
+	size = src_family == AF_INET ? sizeof(struct in_addr) : sizeof(struct in6_addr);
+	if (nla_len(attrs[WGALLOWEDROUTE_A_SRC_IPADDR]) != size ||
+	    nla_len(attrs[WGALLOWEDROUTE_A_DST_IPADDR]) != size)
+		return -EINVAL;
 
-	if (src_family == AF_INET &&
-	    nla_len(attrs[WGALLOWEDROUTE_A_SRC_IPADDR]) == sizeof(struct in_addr) &&
-	    nla_len(attrs[WGALLOWEDROUTE_A_DST_IPADDR]) == sizeof(struct in_addr)) {
+	src = nla_data(attrs[WGALLOWEDROUTE_A_SRC_IPADDR]);
+	dst = nla_data(attrs[WGALLOWEDROUTE_A_DST_IPADDR]);
+	if (staged)
+		return wg_allowedroutes_stage(staged, src_family, src, src_cidr,
+					      dst, dst_cidr, action,
+					      flags & WGALLOWEDROUTE_F_REMOVE_ME);
+	if (src_family == AF_INET) {
 		if (flags & WGALLOWEDROUTE_F_REMOVE_ME)
-			ret = wg_allowedroutes_remove_v4(&peer->device->peer_allowedroutes,
-				peer, nla_data(attrs[WGALLOWEDROUTE_A_SRC_IPADDR]), src_cidr,
-				nla_data(attrs[WGALLOWEDROUTE_A_DST_IPADDR]), dst_cidr,
-				action, &peer->device->device_update_lock);
-		else
-			ret = wg_allowedroutes_insert_v4(&peer->device->peer_allowedroutes,
-				peer, nla_data(attrs[WGALLOWEDROUTE_A_SRC_IPADDR]), src_cidr,
-				nla_data(attrs[WGALLOWEDROUTE_A_DST_IPADDR]), dst_cidr,
-				action, &peer->device->device_update_lock);
-	} else if (src_family == AF_INET6 &&
-		   nla_len(attrs[WGALLOWEDROUTE_A_SRC_IPADDR]) == sizeof(struct in6_addr) &&
-		   nla_len(attrs[WGALLOWEDROUTE_A_DST_IPADDR]) == sizeof(struct in6_addr)) {
-		if (flags & WGALLOWEDROUTE_F_REMOVE_ME)
-			ret = wg_allowedroutes_remove_v6(&peer->device->peer_allowedroutes,
-				peer, nla_data(attrs[WGALLOWEDROUTE_A_SRC_IPADDR]), src_cidr,
-				nla_data(attrs[WGALLOWEDROUTE_A_DST_IPADDR]), dst_cidr,
-				action, &peer->device->device_update_lock);
-		else
-			ret = wg_allowedroutes_insert_v6(&peer->device->peer_allowedroutes,
-				peer, nla_data(attrs[WGALLOWEDROUTE_A_SRC_IPADDR]), src_cidr,
-				nla_data(attrs[WGALLOWEDROUTE_A_DST_IPADDR]), dst_cidr,
-				action, &peer->device->device_update_lock);
+			return wg_allowedroutes_remove_v4(table, peer, src, src_cidr,
+							  dst, dst_cidr, action, lock);
+		return wg_allowedroutes_insert_v4(table, peer, src, src_cidr,
+						  dst, dst_cidr, action, lock);
 	}
+	if (flags & WGALLOWEDROUTE_F_REMOVE_ME)
+		return wg_allowedroutes_remove_v6(table, peer, src, src_cidr,
+						  dst, dst_cidr, action, lock);
+	return wg_allowedroutes_insert_v6(table, peer, src, src_cidr,
+					  dst, dst_cidr, action, lock);
+}
 
+static int set_allowedroutes(struct wg_peer *peer, struct nlattr *routes, bool replace)
+{
+	struct nlattr *attr, *allowedroute[WGALLOWEDROUTE_A_MAX + 1];
+	LIST_HEAD(staged);
+	int rem, ret;
+
+	if (routes) {
+		nla_for_each_nested(attr, routes, rem) {
+			ret = nla_parse_nested(allowedroute, WGALLOWEDROUTE_A_MAX,
+					       attr, NULL, NULL);
+			if (ret < 0)
+				goto err;
+			ret = set_allowedroute(peer, allowedroute, replace ? &staged : NULL);
+			if (ret < 0)
+				goto err;
+		}
+	}
+	if (replace)
+		wg_allowedroutes_replace(&peer->device->peer_allowedroutes, peer,
+					 &staged, &peer->device->device_update_lock);
+	return 0;
+err:
+	wg_allowedroutes_discard(&staged);
 	return ret;
 }
+
+#ifdef DEBUG
+bool __init wg_allowedroutes_netlink_selftest(struct wg_peer *peer)
+{
+	struct allowedips_node ip = { .bitlen = 32, .cidr = 32 };
+	struct wg_device *wg = kzalloc(sizeof(*wg), GFP_KERNEL);
+	struct dump_ctx ctx = { .wg = wg, .next_allowedip = &ip };
+	struct sk_buff *request = NULL, *reply = NULL;
+	struct nlattr *routes, *dumped;
+	const u8 addr[4] = { 10, 0, 0, 1 };
+	unsigned int ip_len;
+	bool ok = false;
+	u64 seq;
+
+	if (!wg)
+		return false;
+	peer->device = wg;
+	init_rwsem(&peer->handshake.lock);
+	INIT_LIST_HEAD(&peer->allowedips_list);
+	list_add(&ip.peer_list, &peer->allowedips_list);
+	mutex_init(&wg->device_update_lock);
+	mutex_lock(&wg->device_update_lock);
+	wg_allowedips_init(&wg->peer_allowedips);
+	wg_allowedroutes_init(&wg->peer_allowedroutes);
+	request = alloc_skb(512, GFP_KERNEL);
+	reply = alloc_skb(512, GFP_KERNEL);
+	if (!request || !reply)
+		goto out;
+	routes = nla_nest_start(request, WGPEER_A_ALLOWEDROUTES);
+	if (!routes ||
+	    get_allowedroute(request, addr, 32, AF_INET, addr, 32, AF_INET,
+			     WGALLOWEDROUTE_ACTION_DENY) ||
+	    get_allowedroute(request, addr, 0, AF_INET, addr, 0, AF_INET,
+			     WGALLOWEDROUTE_ACTION_ALLOW))
+		goto out;
+	nla_nest_end(request, routes);
+	if (set_allowedroutes(peer, routes, true))
+		goto out;
+	seq = wg->peer_allowedroutes.seq;
+
+	/* A bad second rule must not publish the first or invalidate a dump. */
+	dumped = nla_nest_start(reply, WGPEER_A_ALLOWEDROUTES);
+	if (!dumped ||
+	    get_allowedroute(reply, addr, 0, AF_INET, addr, 0, AF_INET,
+			     WGALLOWEDROUTE_ACTION_ALLOW) ||
+	    get_allowedroute(reply, addr, 33, AF_INET, addr, 0, AF_INET,
+			     WGALLOWEDROUTE_ACTION_DENY))
+		goto out;
+	nla_nest_end(reply, dumped);
+	if (set_allowedroutes(peer, dumped, true) != -EINVAL ||
+	    wg->peer_allowedroutes.seq != seq)
+		goto out;
+
+	/* Resume at the last IP, then repeat with room only for that IP. */
+	skb_trim(reply, 0);
+	if (get_peer(peer, reply, &ctx))
+		goto out;
+	dumped = nla_find_nested((struct nlattr *)reply->data, WGPEER_A_ALLOWEDROUTES);
+	if (!dumped || dumped->nla_len != routes->nla_len ||
+	    memcmp(dumped, routes, routes->nla_len))
+		goto out;
+	ip_len = (u8 *)dumped - reply->data;
+	skb_trim(reply, 0);
+	skb_reserve(reply, skb_tailroom(reply) - ip_len);
+	ctx.next_allowedip = &ip;
+	if (get_peer(peer, reply, &ctx) != -EMSGSIZE || reply->len != ip_len ||
+	    ctx.next_allowedip || !ctx.next_allowedroute)
+		goto out;
+	kfree_skb(reply);
+	reply = alloc_skb(512, GFP_KERNEL);
+	if (!reply || get_peer(peer, reply, &ctx) ||
+	    nla_find_nested((struct nlattr *)reply->data, WGPEER_A_ALLOWEDIPS))
+		goto out;
+	dumped = nla_find_nested((struct nlattr *)reply->data, WGPEER_A_ALLOWEDROUTES);
+	ok = dumped && dumped->nla_len == routes->nla_len &&
+	     !memcmp(dumped, routes, routes->nla_len) &&
+	     !set_allowedroutes(peer, NULL, true) && list_empty(&peer->allowedroutes_list);
+out:
+	wg_allowedroutes_remove_by_peer(&wg->peer_allowedroutes, peer,
+					&wg->device_update_lock);
+	mutex_unlock(&wg->device_update_lock);
+	list_del(&ip.peer_list);
+	peer->device = NULL;
+	kfree_skb(request);
+	kfree_skb(reply);
+	kfree(wg);
+	return ok;
+}
+#endif
 
 static int set_peer(struct wg_device *wg, struct nlattr **attrs)
 {
@@ -537,7 +659,6 @@ static int set_peer(struct wg_device *wg, struct nlattr **attrs)
 
 		/* The peer is new, so there aren't allowed IPs to remove. */
 		flags &= ~WGPEER_F_REPLACE_ALLOWEDIPS;
-		flags &= ~WGPEER_F_REPLACE_ALLOWEDROUTES;
 
 		down_read(&wg->static_identity.lock);
 		if (wg->static_identity.has_identity &&
@@ -584,22 +705,23 @@ static int set_peer(struct wg_device *wg, struct nlattr **attrs)
 		size_t len = nla_len(attrs[WGPEER_A_ENDPOINT]);
 		struct endpoint endpoint = { { { 0 } } };
 
-		if (len == sizeof(struct sockaddr_in) && addr->sa_family == AF_INET) {
+		if (len == sizeof(struct sockaddr_in) && addr->sa_family == AF_INET)
 			endpoint.addr4 = *(struct sockaddr_in *)addr;
-			wg_socket_set_peer_endpoint(peer, &endpoint);
-		} else if (len == sizeof(struct sockaddr_in6) && addr->sa_family == AF_INET6) {
+		else if (len == sizeof(struct sockaddr_in6) && addr->sa_family == AF_INET6)
 			endpoint.addr6 = *(struct sockaddr_in6 *)addr;
-			wg_socket_set_peer_endpoint(peer, &endpoint);
+		else {
+			ret = -EINVAL;
+			goto out;
 		}
+		ret = wg_socket_set_peer_endpoint(peer, &endpoint);
+		if (ret)
+			goto out;
 		WRITE_ONCE(peer->tx_single_port, false);
 	}
 
 	if (flags & WGPEER_F_REPLACE_ALLOWEDIPS)
 		wg_allowedips_remove_by_peer(&wg->peer_allowedips, peer,
 					     &wg->device_update_lock);
-	if (flags & WGPEER_F_REPLACE_ALLOWEDROUTES)
-		wg_allowedroutes_remove_by_peer(&wg->peer_allowedroutes, peer,
-					       &wg->device_update_lock);
 
 	if (attrs[WGPEER_A_ALLOWEDIPS]) {
 		struct nlattr *attr, *allowedip[WGALLOWEDIP_A_MAX + 1];
@@ -616,19 +738,11 @@ static int set_peer(struct wg_device *wg, struct nlattr **attrs)
 		}
 	}
 
-	if (attrs[WGPEER_A_ALLOWEDROUTES]) {
-		struct nlattr *attr, *allowedroute[WGALLOWEDROUTE_A_MAX + 1];
-		int rem;
-
-		nla_for_each_nested(attr, attrs[WGPEER_A_ALLOWEDROUTES], rem) {
-			ret = nla_parse_nested(allowedroute, WGALLOWEDROUTE_A_MAX,
-					       attr, NULL, NULL);
-			if (ret < 0)
-				goto out;
-			ret = set_allowedroute(peer, allowedroute);
-			if (ret < 0)
-				goto out;
-		}
+	if (attrs[WGPEER_A_ALLOWEDROUTES] || (flags & WGPEER_F_REPLACE_ALLOWEDROUTES)) {
+		ret = set_allowedroutes(peer, attrs[WGPEER_A_ALLOWEDROUTES],
+					flags & WGPEER_F_REPLACE_ALLOWEDROUTES);
+		if (ret < 0)
+			goto out;
 	}
 
 	if (attrs[WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL]) {

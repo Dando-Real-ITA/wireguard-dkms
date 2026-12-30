@@ -22,21 +22,33 @@ VIA=${VIA_REMOTE_HOST:-}
 X="ip netns exec $NS"
 
 teardown() {
-	ip netns del "$NS" 2>/dev/null || true
-	sleep 1
-	if [ -f "$RUN/loaded" ]; then
-		rmmod wireguard 2>/dev/null || true
-		for m in $(cat "$RUN/deps" 2>/dev/null); do rmmod "$m" 2>/dev/null || true; done
+	[ -d "$RUN" ] || return 0
+	if [ -f "$RUN/netns" ]; then
+		ip netns del "$NS"
+		rm -f "$RUN/netns"
+		sleep 1
 	fi
-	rm -rf "$RUN"
+	if [ -f "$RUN/loaded" ]; then
+		rmmod wireguard
+		rm -f "$RUN/loaded"
+	fi
+	if [ -f "$RUN/deps" ]; then
+		while read -r m; do
+			if [ -d "/sys/module/$m" ]; then rmmod "$m"; fi
+		done < "$RUN/deps"
+	fi
+	rm -f "$RUN/key" "$RUN/deps"
+	rmdir "$RUN"
 	echo "removed; netns: $(ip netns list | grep -cw "$NS"); wireguard loaded: $(lsmod | grep -c '^wireguard ')"
 }
 
 case "${1:-}" in
 keygen)
-	install -d -m 700 "$RUN"
+	mkdir -m 700 "$RUN"
+	trap teardown ERR
 	(umask 077; $WG genkey > "$RUN/key")
 	$WG pubkey < "$RUN/key"
+	trap - ERR
 	;;
 setup)
 	[ $# -eq 3 ] || { echo "usage: $0 setup <wireguard.ko> <lumen1-pubkey>"; exit 2; }
@@ -51,10 +63,13 @@ setup)
 	touch "$RUN/loaded"
 	dmesg | grep 'WireGuard .* loaded' | tail -1
 	ip netns add "$NS"
+	touch "$RUN/netns"
 	ip link add "$IF" type wireguard
+	trap 'ip link del "$IF"; teardown' ERR
 	$WG set "$IF" private-key "$RUN/key" listen-port "$PORT" \
 		peer "$3" endpoint "$PEER_EP" allowed-ips "$PEER_LL/128"
 	ip link set "$IF" netns "$NS"
+	trap 'echo "setup failed; cleaning up"; teardown' ERR
 	ip -n "$NS" link set lo up
 	ip -n "$NS" addr add "$LL" dev "$IF"
 	ip -n "$NS" link set "$IF" up

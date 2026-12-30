@@ -26,8 +26,6 @@ struct sk_buff;
 int wg_packet_queue_init(struct crypt_queue *queue, work_func_t function,
 			 unsigned int len, bool per_cpu);
 void wg_packet_queue_free(struct crypt_queue *queue, bool purge);
-struct multicore_worker __percpu *
-wg_packet_percpu_multicore_worker_alloc(work_func_t function, void *ptr);
 unsigned int wg_packet_consume_batch_bh(struct ptr_ring *ring,
 					struct sk_buff **batch, bool packet_weighted);
 
@@ -90,7 +88,6 @@ struct packet_cb {
 	u8 tx_shard;
 	u8 rx_shard;
 	u8 tx_flags;
-	u32 tx_enqueued_j; /* jiffies, for tx_hol_timeout_us */
 	u32 tx_enqueued_us; /* local_clock() >> 10 with tx_stats_enable, else 0 */
 };
 
@@ -135,7 +132,7 @@ static inline void wg_reset_packet(struct sk_buff *skb, bool encapsulating)
 	skb_reset_inner_headers(skb);
 }
 
-/* CPU load, for steering crypt jobs and TX send workers away from saturated
+/* CPU load, for steering crypt jobs away from saturated
  * CPUs. Ring depth alone misses a CPU whose ring keeps emptying while other
  * work (NIC softirq, the sending application) already uses most of it. Busy
  * is 100 minus idle and iowait percent, averaged over samples taken at most
@@ -150,7 +147,11 @@ struct wg_cpu_load {
 DECLARE_PER_CPU_SHARED_ALIGNED(struct wg_cpu_load, wg_cpu_load);
 extern unsigned int wg_busy_spread_pct;
 #define WG_CPU_LOAD_PERIOD max(msecs_to_jiffies(2), 1UL)
-enum { WG_SELF_SPILL_STEPS = 8, WG_SPREAD_HYSTERESIS_PCT = 15 };
+enum {
+	WG_SELF_SPILL_STEPS = 8,
+	WG_SPREAD_HYSTERESIS_PCT = 15,
+	WG_CRYPT_RING_OVERFLOW = 3
+};
 
 unsigned int wg_cpu_load_refresh(int cpu, struct wg_cpu_load *load, unsigned long stamp);
 
@@ -164,27 +165,19 @@ static inline unsigned int wg_cpu_busy(int cpu)
 	return wg_cpu_load_refresh(cpu, load, stamp);
 }
 
-static inline bool wg_cpu_saturated(int cpu)
-{
-	unsigned int pct = READ_ONCE(wg_busy_spread_pct);
-
-	return pct && wg_cpu_busy(cpu) >= pct;
-}
-
-/* Next online CPU after cpu, other than skip, that is not saturated; -1 if
- * there is none or spreading by load is off.
- */
+/* Bound the load search independently of the full-ring retries. */
 static inline int wg_cpu_next_unsaturated(int cpu, int skip)
 {
-	unsigned int n = num_online_cpus();
+	unsigned int pct = READ_ONCE(wg_busy_spread_pct);
+	unsigned int n = min_t(unsigned int, num_online_cpus(), WG_CRYPT_RING_OVERFLOW);
 
-	if (!READ_ONCE(wg_busy_spread_pct))
+	if (!pct)
 		return -1;
 	while (n--) {
 		cpu = cpumask_next(cpu, cpu_online_mask);
 		if (cpu >= nr_cpu_ids)
 			cpu = cpumask_first(cpu_online_mask);
-		if (cpu != skip && !wg_cpu_saturated(cpu))
+		if (cpu != skip && wg_cpu_busy(cpu) < pct)
 			return cpu;
 	}
 	return -1;
@@ -238,8 +231,7 @@ static inline int wg_cpumask_next_online(int *last_cpu)
 enum {
 	WG_RX_CRYPT_BATCH = 2048,
 	WG_TX_CRYPT_BATCH = 128,
-	WG_CRYPT_CHUNK_PACKETS = 128,
-	WG_CRYPT_RING_OVERFLOW = 3
+	WG_CRYPT_CHUNK_PACKETS = 128
 };
 
 /* Picks the CPU, and so the per-CPU ring, for the next crypt job.
@@ -261,8 +253,8 @@ enum {
  * backs up, keep using it until the batch counter reaches batch_max, then move
  * to the next online CPU. The fan-out thus follows the backlog: more load backs
  * up more rings and reaches more CPUs, light load stays on a few awake ones.
- * Once the cursor has to move on, it skips saturated CPUs; with none
- * unsaturated, it takes the next online CPU. A CPU whose ring keeps emptying is
+ * When moving on, it looks for a non-saturated CPU among the next three;
+ * failing that it takes the next online CPU. A CPU whose ring keeps emptying is
  * not left for being busy: on TX that busy time is mostly its own encryption,
  * and leaving early spread jobs over idle CPUs and cost up to 20% at 8 streams.
  * Keeping a target for a batch matters on RX: waking an idle worker on another
@@ -330,7 +322,6 @@ void wg_prev_queue_init(struct prev_queue *queue);
 bool wg_prev_queue_enqueue(struct prev_queue *queue, struct sk_buff *skb, unsigned int packets);
 
 /* Single consumer */
-struct sk_buff *wg_prev_queue_dequeue(struct prev_queue *queue);
 struct sk_buff *wg_prev_queue_take(struct prev_queue *queue);
 void wg_prev_queue_uncount(struct prev_queue *queue, struct sk_buff *skb);
 

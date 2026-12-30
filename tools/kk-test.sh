@@ -8,46 +8,60 @@
 #         IT_BIN (tools/integrity/wg-integrity), IT_STREAMS (8), IT_DUR (150s for integrity/integrity6, crossing the 120 s rekey; 60s otherwise),
 #         IT_RING/IT_PREFILL (1G/100M; 32M/3.2M under netem, where TCP is slow and must still wrap the ring)
 #         DELAY (netem delay for reorder stages, 400ms), RTO_MIN (B's inner route rto_min in integrity-reorder, 1000ms; must exceed DELAY)
-# Env (or tools/site.conf): WG (stock wg tool), TX_HOL_TIMEOUT_US (tx_hol_timeout_us module parameter),
-# BUSY_SPREAD_PCT (busy_spread_pct; 0 = queue depth only), RX_UNORDERED=1 (experimental rx_unordered), TX_STATS=1 (tx_stats_enable). With it, prints the module's cumulative tx_stats after each stage (TX shard bypass/hold counters and wait histogram).
-set -u
+# Env (or tools/site.conf): WG (stock wg tool), BUSY_SPREAD_PCT (busy_spread_pct; 0 = queue depth only),
+# TX_STATS=1 (tx_stats_enable): print cumulative tx_stats after each stage.
+set -euo pipefail
+[ $# -ge 2 ] || { echo "usage: $0 <ko|intree> <stage...>" >&2; exit 2; }
 KO=$1; shift
+for stage in "$@"; do
+	case $stage in
+	basic|ports|multiflow|reorder|dup|roam|rekey|churn|lifecycle|integrity|integrity6|integrity-reorder|integrity-dup|latency|pps|peers) ;;
+	*) echo "unknown stage: $stage" >&2; exit 2 ;;
+	esac
+done
 TOOLS=$(cd "$(dirname "$0")" && pwd)
 [ -f "$TOOLS/site.conf" ] && . "$TOOLS/site.conf"
-D=/tmp/wgkk
 WG=${WG:-wg}
 IT_BIN=${IT_BIN:-$TOOLS/integrity/wg-integrity}
 A="ip netns exec wgA"; B="ip netns exec wgB"
-mkdir -p $D
 
 cleanup() {
-	[ -n "${CPID:-}" ] && kill "$CPID" 2>/dev/null
-	ip netns pids wgA 2>/dev/null | xargs -r kill 2>/dev/null
-	ip netns pids wgB 2>/dev/null | xargs -r kill 2>/dev/null
-	ip netns del wgA 2>/dev/null; ip netns del wgB 2>/dev/null
-	sleep 1
-	rmmod wireguard 2>/dev/null
+	local rc=$? pid ns m
+	set +e
+	for pid in $(jobs -pr); do kill "$pid" 2>/dev/null; done
+	wait
+	for ns in "${owned_ns[@]}"; do ip netns del "$ns" || rc=1; done
+	if ((loaded)); then sleep 1; rmmod wireguard || rc=1; fi
 	for m in libcurve25519 ip6_udp_tunnel udp_tunnel; do
-		echo "$PREMODS" | grep -qx $m || rmmod $m 2>/dev/null
+		((loading)) && ! grep -qx "$m" <<<"$PREMODS" && rmmod "$m" 2>/dev/null
 	done
 	rm -rf "$D"
+	if ((rc)); then echo "RESULT: FAIL"; else echo "RESULT: PASS"; fi
+	exit "$rc"
 }
 
-lsmod | grep -q '^wireguard ' && { echo "wireguard already loaded; refusing"; exit 1; }
-DM0=$(dmesg | wc -l)
 PREMODS=$(lsmod | awk 'NR>1{print $1}')
+grep -qx wireguard <<<"$PREMODS" && { echo "wireguard already loaded; refusing"; exit 1; }
+namespaces=$(ip netns list)
+grep -Eq '^wg[AB]([[:space:]]|$)' <<<"$namespaces" && { echo "wgA or wgB exists; refusing"; exit 1; }
+DM0=$(dmesg | wc -l)
+owned_ns=(); loading=0; loaded=0
+D=/run/wgkk.$$.$RANDOM
+mkdir -m 700 "$D"
 trap cleanup EXIT
+trap 'exit 1' INT TERM HUP
+ip netns add wgA; owned_ns+=(wgA)
+ip netns add wgB; owned_ns+=(wgB)
 
-if [ "$KO" = intree ]; then modprobe wireguard; else
+loading=1
+if [ "$KO" = intree ]; then modprobe --first-time wireguard; else
 	modprobe -a udp_tunnel ip6_udp_tunnel libcurve25519; insmod "$KO"; fi
-[ -n "${TX_HOL_TIMEOUT_US:-}" ] && echo "$TX_HOL_TIMEOUT_US" > /sys/module/wireguard/parameters/tx_hol_timeout_us
+loaded=1
 [ "${TX_STATS:-0}" = 1 ] && echo Y > /sys/module/wireguard/parameters/tx_stats_enable
 [ -n "${BUSY_SPREAD_PCT:-}" ] && echo "$BUSY_SPREAD_PCT" > /sys/module/wireguard/parameters/busy_spread_pct
-[ "${RX_UNORDERED:-0}" = 1 ] && echo Y > /sys/module/wireguard/parameters/rx_unordered
 [ -n "${DYNDBG:-}" ] && echo 'module wireguard +p' > /sys/kernel/debug/dynamic_debug/control
 echo "module: $(cat /sys/module/wireguard/version) src_ports=$(cat /sys/module/wireguard/parameters/src_ports)"
 
-ip netns add wgA; ip netns add wgB
 ip link add vA netns wgA type veth peer name vB netns wgB
 $A ip link set lo up; $B ip link set lo up
 $A ip addr add 10.98.0.1/24 dev vA; $B ip addr add 10.98.0.2/24 dev vB
@@ -79,18 +93,26 @@ nshow() {
 			awk 'NR>1 && $1 !~ /^#/ {printf "%s=%s ", $1, $2}')"
 	done
 }
+start_iperf() {
+	$A iperf3 -s -1 >$D/iperf-server.log 2>&1 &
+	IPERF_PID=$!; sleep 0.5
+	kill -0 "$IPERF_PID" || { cat "$D/iperf-server.log" >&2; exit 1; }
+}
+stop_job() {
+	jobs -pr | grep -Fx "$1" >/dev/null && kill "$1"
+}
 run_iperf() { # client in B, server in A
-	$A pkill -x iperf3 2>/dev/null; sleep 0.3
-	$A iperf3 -s -D -1; sleep 0.5
+	start_iperf
 	$B iperf3 -c 192.168.78.1 "$@" 2>&1 | grep -E "SUM.*(receiver|sender)|error" | tail -4
+	wait "$IPERF_PID"
 }
 ports_seen() { # <ns-exec> <iface> <src-ip> <dst-port> <iperf args...>
 	local X=$1 IF=$2 SRC=$3 DP=$4; shift 4
-	$X tcpdump -n -i $IF -w $D/p.pcap "udp and src host $SRC and dst port $DP" >/dev/null 2>&1 &
+	$X tcpdump -n -s 64 -i $IF -w - "udp and src host $SRC and dst port $DP" >$D/p.pcap 2>/dev/null &
 	CPID=$!; sleep 0.5
 	run_iperf "$@" >/dev/null
-	kill -INT $CPID; wait $CPID 2>/dev/null; unset CPID
-	$X tcpdump -nnr $D/p.pcap 2>/dev/null | awk '{n = split($3, p, "."); print p[n]}' | sort -nu | wc -l
+	stop_job "$CPID"; wait "$CPID"
+	port_count=$($X tcpdump -nnr $D/p.pcap 2>/dev/null | awk '{n = split($3, p, "."); print p[n]}' | sort -nu | wc -l)
 }
 
 cpustat() { awk '/^cpu[0-9]/ {print $1, $2+$3+$4+$7+$8, $2+$3+$4+$5+$6+$7+$8}' /proc/stat; }
@@ -98,19 +120,27 @@ cpubusy() { # <before-file>: per-CPU busy % since the snapshot, all CPUs (namesp
 	cpustat | paste -d' ' "$1" - | awk '{d = $6 - $3; printf "%s:%d ", substr($1, 4), d ? 100 * ($5 - $2) / d : 0} END {print ""}'
 }
 run_integrity() { # <server addr> <dur> <ring> <prefill>
-	local addr=$1 port=7000
-	$A $IT_BIN -server -listen "$addr:$port" -conns ${IT_STREAMS:-8} >$D/it-srv.log 2>&1 &
+	local addr=$1 port=7000 cap_a cap_b pid
+	$A "$IT_BIN" -server -listen "$addr:$port" -conns "${IT_STREAMS:-8}" >$D/it-srv.log 2>&1 &
 	local SP=$!; sleep 0.5
 	$B ping -c 1 -w 5 -q 192.168.78.1 >/dev/null
 	d0=$(drops); nreset; h0=$(hs); cpustat >$D/cpu0
 	# Outer source ports in each direction, sampled for 3 s after the streams start.
-	( sleep 2; $A timeout 3 tcpdump -n -i vA -s 64 -w $D/ba.pcap 'udp and src host 10.98.0.2 and dst port 51820' >/dev/null 2>&1 ) &
-	( sleep 2; $B timeout 3 tcpdump -n -i vB -s 64 -w $D/ab.pcap 'udp and src host 10.98.0.1 and dst port 51821' >/dev/null 2>&1 ) &
-	$B $IT_BIN -connect "$addr:$port" -streams ${IT_STREAMS:-8} -duration $2 -ring $3 -prefill $4 \
-		-progress 15s >$D/it-cli.log 2>&1
-	local rc=$?
+	( sleep 2; exec $A timeout 3 tcpdump -n -i vA -s 64 -w - 'udp and src host 10.98.0.2 and dst port 51820' >$D/ba.pcap 2>/dev/null ) &
+	cap_a=$!
+	( sleep 2; exec $B timeout 3 tcpdump -n -i vB -s 64 -w - 'udp and src host 10.98.0.1 and dst port 51821' >$D/ab.pcap 2>/dev/null ) &
+	cap_b=$!
+	# A failed client can leave the server blocked in Accept. Never wait unboundedly for it.
+	if ! $B "$IT_BIN" -connect "$addr:$port" -streams "${IT_STREAMS:-8}" -duration "$2" -ring "$3" -prefill "$4" \
+		-progress 15s >$D/it-cli.log 2>&1 ||
+		! grep -qx 'INTEGRITY: PASS' $D/it-cli.log || ! grep -Eq '^total: sent [1-9]' $D/it-cli.log ||
+		! timeout 5 tail --pid="$SP" -s 0.1 -f /dev/null || ! wait "$SP"; then
+		cat $D/it-cli.log $D/it-srv.log
+		fail "integrity test failed"
+		exit 1
+	fi
 	echo "   per-CPU busy %: $(cpubusy $D/cpu0)"
-	wait $SP 2>/dev/null; wait
+	for pid in "$cap_a" "$cap_b"; do wait "$pid" || [ "$?" = 124 ]; done
 	grep -vE "^stream [0-9]+: " $D/it-cli.log | sed 's/^/   /'
 	grep -E "^stream [0-9]+: " $D/it-cli.log | awk '{printf "%s%s", (NR > 1 ? ", " : "   inner 5-tuples (B -> A): "), $3} END {print ""}'
 	grep -E "server:.*mss" $D/it-srv.log | awk '{print $NF == "err=<nil>" ? $5 : $5 " " $NF}' | sort | uniq -c | sed 's/^/   server side /'
@@ -119,7 +149,6 @@ run_integrity() { # <server addr> <dur> <ring> <prefill>
 	done
 	echo "   rx_dropped before: $d0 after: $(drops)"; nshow
 	echo "   handshakes: t0=$h0 t1=$(hs)"
-	[ $rc = 0 ] || fail "integrity test failed"
 }
 
 cores() { # <before-file>: busy CPUs (sum over all CPUs) since the snapshot
@@ -128,15 +157,19 @@ cores() { # <before-file>: busy CPUs (sum over all CPUs) since the snapshot
 kmem() { awk '/^(Slab|VmallocUsed|Percpu):/ {s += $2} END {print s}' /proc/meminfo; } # kB
 now() { date +%s.%N; }
 since() { awk -v a="$1" -v b="$(now)" 'BEGIN {printf "%.2f s", b - a}'; }
+wait_all() {
+	local pid
+	for pid in "$@"; do wait "$pid"; done
+}
 rr() { # <connections>: netperf TCP_RR B->A, 10 s each, run in parallel
-	local i
-	for i in $(seq $1); do $B netperf -j -H 192.168.78.1 -t TCP_RR -l 10 -- -o THROUGHPUT,P50_LATENCY,P99_LATENCY >$D/rr$i 2>&1 & done
-	wait
+	local i pids=()
+	for i in $(seq $1); do $B netperf -j -H 192.168.78.1 -t TCP_RR -l 10 -- -o THROUGHPUT,P50_LATENCY,P99_LATENCY >$D/rr$i 2>&1 & pids+=($!); done
+	wait_all "${pids[@]}"
 	tail -q -n 1 $D/rr* | awk -F, '{t += $1; p += $2; if ($3 > m) m = $3} END {printf "   %.0f transactions/s total, p50 %.0f us (mean of connections), worst p99 %.0f us\n", t, p / NR, m}'
 	rm -f $D/rr*
 }
 pps() { # <streams>: unpaced 64-byte UDP B->A, 10 s
-	$A pkill -x iperf3 2>/dev/null; sleep 0.3; $A iperf3 -s -D -1; sleep 0.5
+	start_iperf
 	cpustat >$D/cpu0
 	$B iperf3 -c 192.168.78.1 -u -b 0 -l 64 -P $1 -t 10 --json 2>&1 | python3 -c '
 import json, sys
@@ -144,6 +177,7 @@ d = sys.stdin.read(); e = json.loads(d[d.index("{"):])["end"]
 s = e.get("sum_sent") or e["sum"]; r = e.get("sum_received") or e["sum"]
 print("   sent %.0f kpps, received %.0f kpps (lost %d)" % (s["packets"] / s["seconds"] / 1e3,
       (r["packets"] - r["lost_packets"]) / r["seconds"] / 1e3, r["lost_packets"]), end="")'
+	wait "$IPERF_PID"
 	echo ", $(cores $D/cpu0) CPUs busy"
 }
 peer_keys() { # <count>: private/public key pairs in $D/keys.priv and $D/keys.pub, generated once
@@ -166,8 +200,8 @@ basic)
 	echo "-- UDP B->A 4 x 150M"; run_iperf -u -b 150M -l 1300 -P 4 -t 5
 	;;
 ports)
-	na=$(ports_seen "$B" vB 10.98.0.1 51821 -P 8 -t 4 -R); echo "A->B outer source ports: $na"
-	nb=$(ports_seen "$A" vA 10.98.0.2 51820 -P 8 -t 4); echo "B->A outer source ports: $nb"
+	ports_seen "$B" vB 10.98.0.1 51821 -P 8 -t 4 -R; na=$port_count; echo "A->B outer source ports: $na"
+	ports_seen "$A" vA 10.98.0.2 51820 -P 8 -t 4; nb=$port_count; echo "B->A outer source ports: $nb"
 	[ "$na" -gt 1 ] && [ "$nb" -gt 1 ] || fail "expected multiple source ports in both directions"
 	;;
 multiflow)
@@ -183,27 +217,27 @@ reorder)
 	run_iperf -u -b 150M -l 1300 -P 4 -t 8
 	echo "-- TCP B->A 8 streams under the same reorder"; run_iperf -P 8 -t 8
 	echo "   rx_dropped before: $d0 after: $(drops)"
-	[ -n "${PCAP:-}" ] && { kill -INT "$CPID"; wait "$CPID"; unset CPID; }
+	[ -n "${PCAP:-}" ] && { stop_job "$CPID"; wait "$CPID"; }
 	$B tc qdisc del dev vB root
 	;;
 dup)
 	$B tc qdisc add dev vB root netem duplicate 50%; $A tc qdisc add dev vA root netem duplicate 50%
 	out=$($B ping -c 40 -i 0.05 192.168.78.1)
-	echo "$out" | tail -2 | head -1; n=$(echo "$out" | grep -c 'DUP!'); echo "DUP! replies: $n"
+	echo "$out" | tail -2 | head -1; n=$(awk '/DUP!/{n++} END{print n+0}' <<<"$out"); echo "DUP! replies: $n"
 	[ "$n" = 0 ] || fail "duplicates passed the replay check"
 	echo "-- TCP B->A 8 streams under duplication"; run_iperf -P 8 -t 5
 	$B tc qdisc del dev vB root; $A tc qdisc del dev vA root
 	;;
 roam)
 	echo "-- B moves 10.98.0.2 -> 10.98.0.3 during 8-stream B->A TCP and flood ping"
-	$A pkill -x iperf3 2>/dev/null; sleep 0.3; $A iperf3 -s -D -1; sleep 0.5
+	start_iperf
 	$B iperf3 -c 192.168.78.1 -P 8 -t 12 >$D/roam-iperf.log 2>&1 &
 	IP=$!
 	$B ping -f -q -w 12 192.168.78.1 >$D/roam-ping.log 2>&1 &
 	PP=$!
 	sleep 4
 	$B ip addr add 10.98.0.3/24 dev vB; $B ip addr del 10.98.0.2/24 dev vB
-	wait $IP $PP
+	wait_all "$IP" "$PP" "$IPERF_PID"
 	grep -E "SUM.*receiver" $D/roam-iperf.log; tail -2 $D/roam-ping.log | head -1
 	ep=$($A $WG show wg0 endpoints | awk '{print $2}'); echo "A's endpoint for B: $ep"
 	case $ep in 10.98.0.3:*) ;; *) fail "endpoint not roamed";; esac
@@ -216,8 +250,9 @@ rekey)
 	h0=$(hs); echo "handshake t0=$h0"
 	$B ping -i 1 -c 140 -q 192.168.78.1 >$D/rekey-ping.log &
 	PP=$!
-	$A pkill -x iperf3 2>/dev/null; sleep 0.3; $A iperf3 -s -D -1; sleep 0.3
+	start_iperf
 	$B iperf3 -c 192.168.78.1 -t 135 -P 8 --bidir -b 20M 2>&1 | grep -E "SUM.*receiver"
+	wait "$IPERF_PID"
 	wait $PP; tail -2 $D/rekey-ping.log | head -1
 	h1=$(hs); echo "handshake t1=$h1"; [ "$h1" -gt "$h0" ] || fail "no rekey"
 	;;
@@ -232,17 +267,20 @@ churn)
 	$B ping -c 1 -w 40 192.168.78.1 >/dev/null && echo "post-churn ping: ok" || fail "post-churn ping"
 	;;
 lifecycle)
-	$A pkill -x iperf3 2>/dev/null; sleep 0.3; $A iperf3 -s -D -1; sleep 0.3
+	start_iperf
 	$B iperf3 -c 192.168.78.1 -P 8 --bidir -t 15 >/dev/null 2>&1 &
 	IP=$!
 	for i in 1 2 3 4 5; do sleep 1; $A ip link set wg0 down; sleep 0.3; $A ip link set wg0 up; done
-	wait $IP
+	wait_all "$IP" "$IPERF_PID"
 	$B ping -c 1 -w 10 192.168.78.1 >/dev/null && echo "ping after down/up under load: ok" || fail "ping after down/up"
-	$A pkill -x iperf3 2>/dev/null; sleep 0.3; $A iperf3 -s -D -1; sleep 0.3
+	start_iperf
 	$B timeout 20 iperf3 -c 192.168.78.1 -P 8 --bidir -t 10 >/dev/null 2>&1 &
 	IP=$!
-	sleep 3; $A ip link del wg0; echo "A wg0 deleted under load"
-	wait $IP
+	sleep 3; kill -0 "$IP"; $A ip link del wg0; echo "A wg0 deleted under load"
+	# Deleting the interface deliberately breaks this connection.
+	wait "$IP" || true
+	stop_job "$IPERF_PID" 2>/dev/null || true
+	wait "$IPERF_PID" 2>/dev/null || true
 	wg0_a
 	$B ping -c 1 -w 10 192.168.78.1 >/dev/null && echo "ping after A wg0 recreated: ok" || fail "ping after A wg0 recreated"
 	;;
@@ -273,20 +311,21 @@ integrity-dup)
 	$B tc qdisc del dev vB root; $A tc qdisc del dev vA root
 	;;
 latency)
-	$A netserver >/dev/null 2>&1; sleep 0.3
+	$A netserver -D >/dev/null 2>&1 &
+	NETPID=$!; sleep 0.3; kill -0 "$NETPID"
 	$B ping -c 2 -q 192.168.78.1 >/dev/null
 	echo "-- ping idle, 1000 x 2 ms"; $B ping -c 1000 -i 0.002 -q 192.168.78.1 | tail -1 | sed 's/^/   /'
 	echo "-- TCP_RR, 1 connection"; rr 1
 	echo "-- TCP_RR, 8 connections"; rr 8
 	echo "-- ping during 8-stream TCP B->A"
-	$A pkill -x iperf3 2>/dev/null; sleep 0.3; $A iperf3 -s -D -1; sleep 0.5
+	start_iperf
 	$B iperf3 -c 192.168.78.1 -P 8 -t 12 >$D/lat-iperf.log 2>&1 &
 	IP=$!; sleep 2
 	$B ping -c 500 -i 0.01 -q 192.168.78.1 | tail -1 | sed 's/^/   /'
-	wait $IP; grep -E "SUM.*receiver" $D/lat-iperf.log | sed 's/^/   /'
+	wait_all "$IP" "$IPERF_PID"; grep -E "SUM.*receiver" $D/lat-iperf.log | sed 's/^/   /'
 	echo "-- UDP 64 B unpaced, 1 stream"; pps 1
 	echo "-- UDP 64 B unpaced, 8 streams"; pps 8
-	$A pkill -x netserver
+	stop_job "$NETPID"; wait "$NETPID" || [ "$?" = 143 ]
 	;;
 pps)
 	for n in ${PPS_STREAMS:-1 8}; do echo "-- UDP 64 B unpaced, $n stream(s)"; pps $n; done
@@ -324,30 +363,39 @@ peers)
 	$A ip link add wg1 type wireguard; $A $WG setconf wg1 $D/wg1.conf
 	$A ip addr add fd7a::1/64 dev wg1 nodad; $A ip link set wg1 up
 	rm -f $D/kp; sleep 1; m1=$(kmem); t=$(now)
-	for i in $(seq $M); do $A ping -6 -c 1 -w 5 -q $(addr $i) >/dev/null & done; wait
+	pids=()
+	for i in $(seq $M); do $A ping -6 -c 1 -w 5 -q $(addr $i) >/dev/null & pids+=($!); done
+	wait_all "${pids[@]}"; elapsed=$(since "$t")
 	hs1=$($A $WG show wg1 latest-handshakes | awk '$2 > 0' | wc -l); sleep 1
-	echo "   first ping to all peers (handshakes): $(since $t), $hs1/$M handshakes; memory $(( ($(kmem) - m1) / M )) KiB per peer (both ends)"
+	echo "   first ping to all peers (handshakes): $elapsed, $hs1/$M handshakes; memory $(( ($(kmem) - m1) / M )) KiB per peer (both ends)"
 	[ "$hs1" = "$M" ] || fail "missing handshakes"
-	for i in $(seq $M); do $A ping -6 -c 50 -i 0.02 -q $(addr $i) >$D/pp$i 2>&1 & done; wait
+	pids=()
+	for i in $(seq $M); do $A ping -6 -c 50 -i 0.02 -q $(addr $i) >$D/pp$i 2>&1 & pids+=($!); done
+	wait_all "${pids[@]}"
 	cat $D/pp* | awk -F'[/ ]' '/received/ {r += $4; s += $1} /^rtt/ {a += $8; n++; if ($9 > m) m = $9}
 		END {printf "   ping all peers in parallel: %d/%d replies, mean avg %.3f ms, worst max %.3f ms\n", r, s, a / n, m}'
 	rm -f $D/pp*
 	for dir in "" -R; do
-		for i in $(seq $M); do $B iperf3 -s -D -1 -p $((5300 + i)) -B $(addr $i); done; sleep 1
+		servers=(); pids=()
+		for i in $(seq $M); do $B iperf3 -s -1 -p $((5300 + i)) -B $(addr $i) >/dev/null & servers+=($!); done; sleep 1
 		cpustat >$D/cpu0
-		for i in $(seq $M); do $A iperf3 -6 -c $(addr $i) -p $((5300 + i)) -t 10 --connect-timeout 3000 $dir --json >$D/pi$i.json 2>&1 & done; wait
+		for i in $(seq $M); do $A iperf3 -6 -c $(addr $i) -p $((5300 + i)) -t 10 --connect-timeout 3000 $dir --json >$D/pi$i.json 2>&1 & pids+=($!); done
+		wait_all "${pids[@]}" "${servers[@]}"
 		c=$(cores $D/cpu0)
 		python3 - $D/pi*.json <<'EOF'
 import json, sys
 bps, retr, bad = [], 0, 0
 for f in sys.argv[1:]:
 	try:
-		e = json.load(open(f))["end"]
+		d = json.load(open(f))
+		if "error" in d: raise ValueError(d["error"])
+		e = d["end"]
 		bps.append(e["sum_received"]["bits_per_second"] / 1e9); retr += e["sum_sent"].get("retransmits", 0)
 	except Exception:
 		bad += 1
 print("   %d TCP streams, one per peer: %.2f Gbit/s total, per peer min/max %.2f/%.2f, retransmits %d, failed %d"
       % (len(bps) + bad, sum(bps), min(bps or [0]), max(bps or [0]), retr, bad), end="")
+sys.exit(int(bool(bad)))
 EOF
 		echo " ($([ -n "$dir" ] && echo "B->A" || echo "A->B")), $c CPUs busy"
 		rm -f $D/pi*.json
@@ -360,4 +408,4 @@ esac
 done
 echo "=== kernel warnings since load:"
 dmesg | tail -n +$((DM0+1)) | grep -iE "BUG|WARNING|Oops|use-after|refcount|kfree|vfree|lockdep|circular|wireguard.*(error|fail)" || echo none
-[ $FAIL = 0 ] && echo "RESULT: PASS" || echo "RESULT: FAIL"
+exit "$FAIL"

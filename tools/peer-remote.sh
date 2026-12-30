@@ -50,9 +50,10 @@ setup)
 	route_exists && { echo "route for $PEER_IP exists; refusing"; exit 1; }
 	[ -e "$KEY" ] && { echo "$KEY exists; refusing"; exit 1; }
 	[ -d /etc/wireguard ] || { echo "/etc/wireguard missing; refusing"; exit 1; }
-	trap 'echo "setup failed; cleaning up"; teardown' ERR
-	(umask 077; wg genkey > "$KEY")
 	ip link add "$IF" type wireguard
+	trap 'ip link del "$IF"' ERR
+	(umask 077; set -C; wg genkey > "$KEY")
+	trap 'echo "setup failed; cleaning up"; teardown' ERR
 	wg set "$IF" private-key "$KEY" listen-port "$PORT" \
 		peer "$2" endpoint "$PEER_EP" allowed-ips "$PEER_LL/128${PEER_IP:+,$PEER_IP/128}"
 	ip addr add "$LL" dev "$IF"

@@ -470,9 +470,9 @@ void wg_socket_get_peer_endpoint(struct wg_peer *peer,
 	rcu_read_unlock_bh();
 }
 
-static void wg_socket_update_peer_endpoint(struct wg_peer *peer,
-					   const struct endpoint *endpoint,
-					   bool from_data)
+static int wg_socket_update_peer_endpoint(struct wg_peer *peer,
+					  const struct endpoint *endpoint,
+					  bool from_data)
 {
 	struct wg_endpoint_state *old_state, *new_state;
 	struct endpoint updated;
@@ -482,10 +482,11 @@ static void wg_socket_update_peer_endpoint(struct wg_peer *peer,
 		old_state = rcu_dereference_bh(peer->endpoint_state);
 		updated = *endpoint;
 		if (from_data) {
-			if (old_state &&
+			if (old_state && !atomic_read(&old_state->src4_disabled) &&
+			    !atomic_read(&old_state->src6_disabled) &&
 			    endpoint_data_eq(endpoint, &old_state->endpoint)) {
 				rcu_read_unlock_bh();
-				return;
+				return 0;
 			}
 			if (old_state &&
 			    endpoint_same_ip(endpoint, &old_state->endpoint)) {
@@ -496,10 +497,11 @@ static void wg_socket_update_peer_endpoint(struct wg_peer *peer,
 					updated.addr6.sin6_port =
 						old_state->endpoint.addr6.sin6_port;
 			}
-		} else if (old_state &&
+		} else if (old_state && !atomic_read(&old_state->src4_disabled) &&
+			   !atomic_read(&old_state->src6_disabled) &&
 			   endpoint_eq(endpoint, &old_state->endpoint)) {
 			rcu_read_unlock_bh();
-			return;
+			return 0;
 		}
 
 		new_state = endpoint_state_alloc(peer, &updated);
@@ -508,7 +510,7 @@ static void wg_socket_update_peer_endpoint(struct wg_peer *peer,
 			pr_warn_ratelimited("%s: Unable to allocate endpoint state for peer %llu\n",
 					    peer->device->dev->name,
 					    peer->internal_id);
-			return;
+			return -ENOMEM;
 		}
 
 		spin_lock_bh(&peer->endpoint_lock);
@@ -525,18 +527,18 @@ static void wg_socket_update_peer_endpoint(struct wg_peer *peer,
 
 		if (old_state)
 			call_rcu(&old_state->rcu, endpoint_state_free_rcu);
-		return;
+		return 0;
 	}
 }
 
-void wg_socket_set_peer_endpoint(struct wg_peer *peer,
-				 const struct endpoint *endpoint)
+int wg_socket_set_peer_endpoint(struct wg_peer *peer,
+				const struct endpoint *endpoint)
 {
 	if (endpoint->addr.sa_family != AF_INET &&
 	    (!IS_ENABLED(CONFIG_IPV6) ||
 	     endpoint->addr.sa_family != AF_INET6))
-		return;
-	wg_socket_update_peer_endpoint(peer, endpoint, false);
+		return -EAFNOSUPPORT;
+	return wg_socket_update_peer_endpoint(peer, endpoint, false);
 }
 
 void wg_socket_set_peer_endpoint_from_data(struct wg_peer *peer,

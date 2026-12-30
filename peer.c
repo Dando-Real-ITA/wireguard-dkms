@@ -21,6 +21,15 @@
 static struct kmem_cache *peer_cache;
 static atomic64_t peer_counter = ATOMIC64_INIT(0);
 
+static void peer_rx_shards_maybe_enable(struct wg_peer *peer)
+{
+	lockdep_assert_held(&peer->rx_queue_lock);
+	if (peer->rx_shards_prepared && !peer->rx_active &&
+	    !atomic_read(&peer->rx_shard0.queue_count))
+		smp_store_release(&peer->rx_shard_count,
+				  peer->rx_shard_target_count);
+}
+
 static void peer_rx_shard_worker(struct work_struct *work)
 {
 	struct wg_peer *peer = container_of(work, struct wg_peer, rx_shard_work);
@@ -60,18 +69,18 @@ static void peer_rx_shard_worker(struct work_struct *work)
 	peer->rx_shards_extra = shards;
 	peer->rx_shards_prepared = true;
 	peer->rx_shards_pending = false;
+	peer_rx_shards_maybe_enable(peer);
 	spin_unlock_bh(&peer->rx_queue_lock);
-	wg_peer_rx_shards_maybe_enable(peer);
 }
 
-void wg_peer_rx_shards_maybe_enable(struct wg_peer *peer)
+/* Before activation only shard 0 can poll, with one batch in flight.
+ * Once activated no shard needs this peer-wide lock on completion.
+ */
+void wg_peer_rx_batch_done(struct wg_peer *peer)
 {
 	spin_lock_bh(&peer->rx_queue_lock);
-	if (peer->rx_shards_prepared && peer->rx_shard_count == 1 &&
-	    !atomic_read(&peer->rx_active) &&
-	    !atomic_read(&peer->rx_shard0.queue_count))
-		smp_store_release(&peer->rx_shard_count,
-				  peer->rx_shard_target_count);
+	peer->rx_active = false;
+	peer_rx_shards_maybe_enable(peer);
 	spin_unlock_bh(&peer->rx_queue_lock);
 }
 
@@ -109,7 +118,6 @@ struct wg_peer *wg_peer_create(struct wg_device *wg,
 	u64_stats_init(&peer->rx_shard0.rx_bytes_syncp);
 	u64_stats_set(&peer->rx_shard0.rx_bytes, 0);
 	atomic_set(&peer->rx_shard0.queue_count, 0);
-	atomic_set(&peer->rx_active, 0);
 	spin_lock_init(&peer->rx_queue_lock);
 	spin_lock_init(&peer->rx_endpoint_lock);
 	INIT_WORK(&peer->rx_shard_work, peer_rx_shard_worker);
