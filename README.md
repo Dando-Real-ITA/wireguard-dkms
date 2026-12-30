@@ -20,9 +20,24 @@ The wire format and handshake are unchanged. The netlink extensions are additive
   - [Larger, packet-counted queues](#queue-limits-and-memory) instead of the stock 1,024-packet per-peer queues, which overflowed silently under load.
   - [Timer coalescing](#timer-coalescing): per-packet timer updates batched to at most one every 250 ms per peer.
 
-On 1.2.7, 4–16 TCP streams reached 8.6–8.7 Gbit/s VM → host and 7.7–8.7 Gbit/s in reverse on the 10 GbE path described below. Forwarding and guest NIC drops
-made UDP results variable. A separate local experiment with unordered TX and RX gave no throughput gain and about 9× the reverse TCP retransmits.
-The experimental `tx_hol_timeout_us` and `rx_unordered` options have since been removed; remove them from module load configurations before upgrading.
+1.2.8 on both ends: 16-vCPU VMware VM ↔ 32-CPU host (i40e) over 10 GbE, through a router VM on the same ESXi host, tunnel MTU 1420, iperf3 over IPv6,
+10 s runs, received Gbit/s. UDP is paced to 9.5 Gbit/s total on the wire (8.35 Gbit/s payload) so the sender's own NIC queue does not overflow:
+
+| Test                     | VM → host                         | host → VM                                    |
+|--------------------------|-----------------------------------|----------------------------------------------|
+| TCP, 1 stream            | 4.27–4.28, 0 retr                 | 2.45–3.00, 0 retr                            |
+| TCP, 4 streams           | 5.6–8.7, 0 retr (flow hashing)    | 6.8–7.2, 0.2k–6k retr                        |
+| TCP, 8 streams           | 7.9–8.7, 0 retr                   | 7.7–8.6, 14k–250k retr                       |
+| TCP, 16 streams          | 8.5, 0–173 retr                   | 8.2, ~450k retr                              |
+| UDP 1300 B, 1 stream     | 4.2, 1–3% lost (sender CPU-bound) | 3.0–3.1, 0% lost                             |
+| UDP 1300 B, 8 streams    | 7.6–8.3, 0.4–8% lost              | 8.1–8.3, 0.3–2.8% lost                       |
+| TCP integrity, 8 streams | 44.4 GB echoed and verified, 60 s | 46.0 GB echoed and verified, 60 s            |
+
+host → VM TCP retransmits and UDP loss matched the VM's virtual NIC receive errors (`pkts rx err`) within 0.5% where measured, not tunnel drops; WireGuard
+interfaces dropped nothing in the TCP runs. With 4 streams, throughput depends on how the flows hash onto the receiver's RSS queues. Routed integrity
+through the host to a third machine also passed (see [Routing Behavior](#routing-behavior)); with the two runs above, 145.9 GB were verified in four 60 s runs.
+A separate local experiment with unordered TX and RX gave no throughput gain and about 9× the reverse TCP retransmits; the experimental
+`tx_hol_timeout_us` and `rx_unordered` options have been removed, so remove them from module load configurations before upgrading.
 
 Earlier measurements on one peer over a 10 GbE link (16-vCPU VMware VM ↔ 32-CPU host, both running 1.2.5, tunnel MTU 1420, iperf3 over IPv6, 10 s runs).
 "Before" is the fork without the multicore changes:
@@ -108,6 +123,11 @@ Current phase:
 
 This phase is intended to allow routed IPv6 traffic through when the kernel has already resolved a gateway or nexthop that belongs to a peer. If the route was chosen from ECMP or a nexthop group, WireGuard follows the concrete member already selected for that packet instead of trying to reason about the whole group.
 
+Tested on 1.2.8: a VM whose only AllowedIPs entry is the remote peer's link-local address reaches a third host behind that peer through a static route
+via the link-local gateway, with the return route announced by babeld and no `allowedroutes` rules (allow-all). Tracepath shows PMTU 1420 and 8-stream
+TCP integrity passed in both directions (25.4 GB at 3.3 Gbit/s and 30.1 GB at 3.9 Gbit/s, 60 s each). The forwarded leg beyond the peer was the limit;
+it also retransmits without the tunnel.
+
 ## Allowedroutes
 
 `allowedroutes` is a receive-only policy mechanism.
@@ -181,6 +201,11 @@ sudo modprobe wireguard src_ports=1
 restores single-source-port behavior. The parameter is read-only after module
 load. Additional source ports are kernel-assigned ephemeral ports, so
 firewall/conntrack policy and NAT devices must allow their associated flows.
+
+A Linux router between the peers can put these flows on an nftables software
+flowtable (`flow add @ft` for UDP to or from the WireGuard port). In a test on a
+7.0 kernel router, about 98% of forwarded tunnel packets took the fast path;
+throughput did not change because the router was not the bottleneck.
 
 For RSS to spread traffic by source port, the receiving NIC must include UDP
 ports in its hash. Use `-n` to inspect and `-N` to configure the hash, if the NIC
