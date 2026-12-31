@@ -146,6 +146,8 @@ struct wg_cpu_load {
 };
 DECLARE_PER_CPU_SHARED_ALIGNED(struct wg_cpu_load, wg_cpu_load);
 extern unsigned int wg_busy_spread_pct;
+extern bool wg_tx_inline;
+extern bool wg_rx_inline;
 #define WG_CPU_LOAD_PERIOD max(msecs_to_jiffies(2), 1UL)
 enum {
 	WG_SELF_SPILL_STEPS = 8,
@@ -199,7 +201,9 @@ static inline unsigned int wg_self_spill_step(unsigned int spill, unsigned int b
 	return spill;
 }
 
-/* Whether the calling CPU may take this job itself (RX prefer-self). */
+/* Whether the calling CPU may take this job itself (RX prefer-self, TX inline).
+ * BH must be disabled: w belongs to the calling CPU.
+ */
 static inline bool wg_crypt_queue_self_allowed(struct multicore_worker *w, int self)
 {
 	unsigned long now = jiffies;
@@ -231,7 +235,9 @@ static inline int wg_cpumask_next_online(int *last_cpu)
 enum {
 	WG_RX_CRYPT_BATCH = 2048,
 	WG_TX_CRYPT_BATCH = 128,
-	WG_CRYPT_CHUNK_PACKETS = 128
+	WG_CRYPT_CHUNK_PACKETS = 128,
+	/* Largest TX job encrypted inline: one GSO super-packet. */
+	WG_TX_INLINE_PACKETS = 64
 };
 
 /* Picks the CPU, and so the per-CPU ring, for the next crypt job.
@@ -414,6 +420,19 @@ static inline int wg_queue_enqueue_per_device_tx(struct crypt_queue *device_queu
 	return 0;
 }
 
+/* Returned by wg_queue_enqueue_per_device_and_rx_peer() when the job is queued
+ * on its RX shard but the caller must decrypt it itself.
+ */
+#define WG_RX_DECRYPT_INLINE 1
+
+/* Queues the job on its RX shard, in arrival order, then picks a CPU to
+ * decrypt it. When that is the calling CPU and rx_inline is set, returns
+ * WG_RX_DECRYPT_INLINE instead of producing to the CPU's own ring: its worker
+ * would run there right after this softirq anyway, so decrypting now saves the
+ * ring round trip and the work item, and delivery by the shard's NAPI follows
+ * in the same net_rx_action pass. Self-spill and self_batch still divert jobs
+ * off a saturated CPU or one whose ring backs up with other CPUs' jobs.
+ */
 static inline int wg_queue_enqueue_per_device_and_rx_peer(
 	struct crypt_queue *device_queue, struct wg_peer *peer,
 	struct sk_buff *skb, struct workqueue_struct *wq)
@@ -478,6 +497,8 @@ static inline int wg_queue_enqueue_per_device_and_rx_peer(
 
 	target = wg_crypt_queue_next_cpu(device_queue, &device_queue->last_cpu, &device_queue->batch,
 					 WG_RX_CRYPT_BATCH, true);
+	if (target == smp_processor_id() && READ_ONCE(wg_rx_inline))
+		return WG_RX_DECRYPT_INLINE;
 	cpu = wg_crypt_queue_produce_bh(device_queue, skb, target);
 	if (unlikely(cpu < 0))
 		return -EPIPE;

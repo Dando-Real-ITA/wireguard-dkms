@@ -830,6 +830,26 @@ next:
 	return work_done;
 }
 
+/* Kept out of line: decrypt_packet()'s scatterlist would otherwise land in
+ * the frame of wg_packet_consume_data(), on the NIC softirq's stack.
+ */
+static noinline void wg_packet_decrypt_one(struct sk_buff *skb)
+{
+	bool auth_failure;
+	bool decrypted = decrypt_packet(skb, PACKET_CB(skb)->keypair, &auth_failure);
+
+	if (unlikely(!decrypted)) {
+		struct net_device *dev = PACKET_PEER(skb)->device->dev;
+
+		if (auth_failure)
+			DEV_STATS_INC(dev, rx_errors);
+		else
+			DEV_STATS_INC(dev, rx_dropped);
+	}
+	wg_queue_enqueue_per_peer_rx(skb, likely(decrypted) ? PACKET_STATE_CRYPTED :
+							      PACKET_STATE_DEAD);
+}
+
 void wg_packet_decrypt_worker(struct work_struct *work)
 {
 	struct multicore_worker *worker = container_of(work, struct multicore_worker, work);
@@ -839,23 +859,7 @@ void wg_packet_decrypt_worker(struct work_struct *work)
 
 	while ((count = wg_packet_consume_batch_bh(ring, batch, false)) != 0) {
 		for (i = 0; i < count; ++i) {
-			struct sk_buff *skb = batch[i];
-			bool auth_failure;
-			bool decrypted = decrypt_packet(skb, PACKET_CB(skb)->keypair,
-							&auth_failure);
-			enum packet_state state = likely(decrypted) ? PACKET_STATE_CRYPTED :
-								       PACKET_STATE_DEAD;
-
-			if (unlikely(!decrypted)) {
-				struct net_device *dev = PACKET_PEER(skb)->device->dev;
-
-				if (auth_failure)
-					DEV_STATS_INC(dev, rx_errors);
-				else
-					DEV_STATS_INC(dev, rx_dropped);
-			}
-
-			wg_queue_enqueue_per_peer_rx(skb, state);
+			wg_packet_decrypt_one(batch[i]);
 			if (need_resched())
 				cond_resched();
 		}
@@ -881,6 +885,11 @@ static void wg_packet_consume_data(struct wg_device *wg, struct sk_buff *skb)
 
 	ret = wg_queue_enqueue_per_device_and_rx_peer(&wg->decrypt_queue, peer, skb,
 						      wg->packet_crypt_wq);
+	if (ret == WG_RX_DECRYPT_INLINE) {
+		wg_packet_decrypt_one(skb);
+		rcu_read_unlock_bh();
+		return;
+	}
 	if (unlikely(ret == -EPIPE)) {
 		DEV_STATS_INC(wg->dev, rx_dropped);
 		wg_queue_enqueue_per_peer_rx(skb, PACKET_STATE_DEAD);

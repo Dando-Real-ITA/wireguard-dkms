@@ -16,7 +16,17 @@ DEFINE_PER_CPU_SHARED_ALIGNED(struct wg_cpu_load, wg_cpu_load);
 unsigned int wg_busy_spread_pct = 90;
 module_param_named(busy_spread_pct, wg_busy_spread_pct, uint, 0644);
 MODULE_PARM_DESC(busy_spread_pct,
-		 "Busy percent at which a CPU counts as saturated: RX hands off part of its own decryption, and crypt cursors moving on skip it (0: only queue depth decides)");
+		 "Busy percent at which a CPU counts as saturated: RX hands off part of its own decryption, TX inline encryption part of its jobs, and crypt cursors moving on skip it (0: only queue depth decides)");
+
+bool wg_tx_inline = true;
+module_param_named(tx_inline, wg_tx_inline, bool, 0644);
+MODULE_PARM_DESC(tx_inline,
+		 "Encrypt small jobs transmitted from softirq (forwarding, ACK-clocked TCP) on that CPU while it is not saturated, instead of handing them to a crypt worker");
+
+bool wg_rx_inline = true;
+module_param_named(rx_inline, wg_rx_inline, bool, 0644);
+MODULE_PARM_DESC(rx_inline,
+		 "Decrypt in the receiving softirq when RX would queue the job to that same CPU, instead of waking its crypt worker");
 
 static int wg_cpu_busy_get(char *buffer, const struct kernel_param *kp)
 {

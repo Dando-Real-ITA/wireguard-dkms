@@ -25,6 +25,12 @@ The wire format and handshake are unchanged. The netlink extensions are additive
     [Flow-sharded RX](#flow-sharded-rx)). On one 32-CPU host (`tools/fwd-bench.sh`), forwarding 64 B packets across 1,000 flows rose 9–28% at 4–16
     generator threads (8 threads: 0.92 → 1.09 Mpps, 16 threads: 1.05 → 1.31 Mpps); single-flow rates and TCP did not change beyond noise.
     Removing 5,000 peers takes slightly longer (about 0.5 s instead of 0.4 s; deleting the interface about 51 s instead of 50 s).
+  - Crypto on the current CPU, without a worker handoff, when that CPU would do it anyway (`rx_inline`, `tx_inline`; see
+    [Flow-sharded RX](#flow-sharded-rx) and [Flow-sharded TX](#flow-sharded-tx)). RX decrypts in the receive softirq when it picks the receiving CPU;
+    TX encrypts jobs of up to 64 packets transmitted from softirq (forwarding, ACK-clocked TCP). The in-order send and delivery steps are unchanged.
+    On the 32-CPU forwarding benchmark, `tx_inline` raised one flow of 64 B packets 16% (0.195 → 0.227 Mpps) and forwarded single-stream TCP 9%
+    (3.02 → 3.29 Gbit/s); `rx_inline` raised the 64 B single flow about 15–24%. Multi-flow forwarding changed by −2% to +4%. Across hosts,
+    `rx_inline` gave +4% for 4 received TCP streams (7.67 → 7.98 Gbit/s over 12 runs) with equal CPU per Gbit/s.
 
 1.2.8 on both ends: 16-vCPU VMware VM ↔ 32-CPU host (i40e) over 10 GbE, through a router VM on the same ESXi host, tunnel MTU 1420, iperf3 over IPv6,
 10 s runs, received Gbit/s. UDP is paced to 9.5 Gbit/s total on the wire (8.35 Gbit/s payload) so the sender's own NIC queue does not overflow:
@@ -266,6 +272,8 @@ collision only holds a ready packet until the next poll, so order is kept.
 Decryption prefers the CPU that received the packet while its crypto ring keeps emptying. A ring that keeps emptying does not show that the CPU has
 time to spare: a NAPI CPU can be 95% busy and still keep up. So when a CPU's busy time reaches `busy_spread_pct`, it hands off one more eighth of its
 own jobs every 2 ms, and takes them back as its busy time drops 15 points below the threshold.
+With `rx_inline` (default on), a job kept on the receiving CPU is decrypted right away in the receive softirq instead of through that CPU's ring and
+worker, which would only run after the softirq anyway; the shard's NAPI then delivers it in the same softirq pass.
 
 Each active RX shard queues at most 16,384 decrypted-or-pending packets; a full shard drops (counted in `rx_dropped`) while other shards keep accepting.
 The replay bitmap stays a single window per keypair: the outer UDP port that selects a shard is not authenticated, so per-shard windows would allow replays.
@@ -279,6 +287,10 @@ encrypted and sent in parallel while each flow keeps its order.
 - Each shard picks encryption CPUs with its own cursor, which starts at the shard's CPU and moves on only when the current CPU falls behind. Light load
   stays on a few busy CPUs instead of waking idle ones (deep C-state exits cost up to about 100 µs each); heavy load still fans out to more CPUs.
   The sending CPU is not preferred: it is often the application's thread, and encrypting there takes CPU time from the sender.
+- With `tx_inline` (default on), a job of up to 64 packets transmitted from softirq, such as a forwarded packet or TCP output clocked by an incoming
+  ACK, is encrypted on that CPU instead of going through a ring and a worker; the shard's send worker still sends it in order. A saturated CPU hands
+  one more eighth of these jobs to the workers every 2 ms, as RX does. Jobs from application threads always go to the workers: encrypting in the
+  sender's context did not raise single-flow UDP throughput in testing.
 - When the cursor moves on, it checks up to three online CPUs for one below `busy_spread_pct` (sampled every 2 ms from the kernel's idle accounting).
   Otherwise it uses normal rotation. The separate full-ring fallback tries up to three additional CPUs. Both limits apply on TX and RX.
   A CPU whose ring keeps emptying is not left just for being busy: on TX that busy time is mostly
@@ -313,7 +325,9 @@ Queue limits count packets, not bytes; skb memory is allocated only as packets a
 | Parameter | Default | Meaning |
 |-----------|---------|---------|
 | `src_ports` | 64 | Outer UDP source ports per peer; see [Per-Flow UDP Source Ports](#per-flow-udp-source-ports). |
-| `busy_spread_pct` | 90 | CPU busy % at which RX hands off part of the receiving CPU's decryption, and crypto cursors moving on skip that CPU; 0 uses queue depth only. |
+| `busy_spread_pct` | 90 | CPU busy % at which RX hands off part of the receiving CPU's decryption, TX inline encryption hands off part of its jobs, and crypto cursors moving on skip that CPU; 0 uses queue depth only. |
+| `rx_inline` | Y | Decrypt in the receive softirq when RX keeps the job on the receiving CPU, instead of queueing it to that CPU's worker. |
+| `tx_inline` | Y | Encrypt jobs of up to 64 packets transmitted from softirq on that CPU while it is not saturated, instead of handing them to a worker. |
 | `cpu_busy` | read-only | Last sampled busy % per online CPU, as used by `busy_spread_pct`. |
 | `tx_stats_enable` | N | Count TX jobs, cross-flow bypasses, held jobs and enqueue-to-send wait. Costs a clock read per job at enqueue. |
 | `tx_stats` | read-only | `jobs N bypassed N held N wait_us_log2 <21 counts>`; approximate log₂ wait in µs, last bucket includes overflow. The worker samples once per jiffy per run. |

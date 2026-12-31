@@ -608,6 +608,25 @@ void wg_packet_tx_worker(struct work_struct *work)
 	wg_tx_run_put(shard, &run);
 }
 
+/* Out of line so that encrypt_packet()'s scatterlist is not in the frame of
+ * wg_packet_send_staged_packets_shard() on the transmit path.
+ */
+static noinline void wg_packet_encrypt_job(struct sk_buff *first)
+{
+	enum packet_state state = PACKET_STATE_CRYPTED;
+	struct sk_buff *skb, *next;
+
+	skb_list_walk_safe(first, skb, next) {
+		if (likely(encrypt_packet(skb, PACKET_CB(first)->keypair))) {
+			wg_reset_packet(skb, true);
+		} else {
+			state = PACKET_STATE_DEAD;
+			break;
+		}
+	}
+	wg_queue_enqueue_per_peer_tx(first, state);
+}
+
 void wg_packet_encrypt_worker(struct work_struct *work)
 {
 	struct multicore_worker *worker = container_of(work, struct multicore_worker, work);
@@ -617,19 +636,7 @@ void wg_packet_encrypt_worker(struct work_struct *work)
 
 	while ((count = wg_packet_consume_batch_bh(ring, batch, true)) != 0) {
 		for (i = 0; i < count; ++i) {
-			struct sk_buff *first = batch[i], *skb, *next;
-			enum packet_state state = PACKET_STATE_CRYPTED;
-
-			skb_list_walk_safe(first, skb, next) {
-				if (likely(encrypt_packet(skb,
-						PACKET_CB(first)->keypair))) {
-					wg_reset_packet(skb, true);
-				} else {
-					state = PACKET_STATE_DEAD;
-					break;
-				}
-			}
-			wg_queue_enqueue_per_peer_tx(first, state);
+			wg_packet_encrypt_job(batch[i]);
 			if (need_resched())
 				cond_resched();
 		}
@@ -665,10 +672,26 @@ static bool wg_packet_create_data(struct wg_peer *peer, struct sk_buff *first,
 	return false;
 }
 
-static void wg_packet_create_data_crypt(struct wg_peer *peer, struct sk_buff *first)
+/* With tx_inline, a small job transmitted from softirq (forwarded packets,
+ * TCP output clocked by incoming ACKs) is encrypted here, which saves the
+ * ring, the worker wakeup and the cache misses of another CPU; the shard
+ * worker still sends it in order. Application threads keep handing jobs to the
+ * workers: encrypting in their context did not raise single-flow UDP
+ * throughput, and takes CPU time from the sender. The RX self-spill state of
+ * this CPU's encrypt worker hands one more eighth of the jobs to the workers
+ * per sample while the CPU stays saturated.
+ */
+static void wg_packet_create_data_crypt(struct wg_peer *peer, struct sk_buff *first,
+					unsigned int packets)
 {
 	struct wg_device *wg = peer->device;
 
+	if (packets <= WG_TX_INLINE_PACKETS && READ_ONCE(wg_tx_inline) && in_serving_softirq() &&
+	    wg_crypt_queue_self_allowed(this_cpu_ptr(wg->encrypt_queue.worker),
+					smp_processor_id())) {
+		wg_packet_encrypt_job(first);
+		return;
+	}
 	if (unlikely(wg_queue_enqueue_per_device_tx(&wg->encrypt_queue,
 						    &peer->tx_shards[PACKET_CB(first)->tx_shard],
 						    first, wg->packet_crypt_wq)))
@@ -882,7 +905,7 @@ static void wg_packet_send_staged_packets_shard(struct wg_peer *peer,
 		first = NULL;
 	spin_unlock(&shard->send_lock);
 	if (first)
-		wg_packet_create_data_crypt(peer, first);
+		wg_packet_create_data_crypt(peer, first, packet_count);
 	rcu_read_unlock_bh();
 	return;
 
