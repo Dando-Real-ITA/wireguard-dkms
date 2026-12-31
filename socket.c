@@ -163,7 +163,11 @@ static int send4(struct wg_device *wg, struct wg_endpoint_state *state,
 	skb->ignore_df = 1;
 	udp_tunnel_xmit_skb(rt, sock, skb, fl.saddr, fl.daddr, ds,
 			    ip4_dst_hoplimit(&rt->dst), 0, fl.fl4_sport,
-			    fl.fl4_dport, false, false, 0);
+			    fl.fl4_dport, false, false
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
+			    , 0
+#endif
+			    );
 	goto out;
 
 err:
@@ -232,7 +236,11 @@ static int send6(struct wg_device *wg, struct wg_endpoint_state *state,
 	skb->ignore_df = 1;
 	udp_tunnel6_xmit_skb(dst, sock, skb, skb->dev, &fl.saddr, &fl.daddr, ds,
 			     ip6_dst_hoplimit(dst), flowlabel, fl.fl6_sport,
-			     fl.fl6_dport, false, 0);
+			     fl.fl6_dport, false
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
+			     , 0
+#endif
+			     );
 	goto out;
 
 err:
@@ -665,7 +673,7 @@ retry:
 		return ret;
 	}
 	set_sock_opts(new4);
-	#if UTS_UBUNTU_RELEASE_ABI < 38
+	#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 0, 0) || UTS_UBUNTU_RELEASE_ABI < 38
 	setup_udp_tunnel_sock(net, new4, cfg);
 	#else
 	setup_udp_tunnel_sock(net, new4->sk, cfg);
@@ -684,7 +692,7 @@ retry:
 			return ret;
 		}
 		set_sock_opts(new6);
-		#if UTS_UBUNTU_RELEASE_ABI < 38
+		#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 0, 0) || UTS_UBUNTU_RELEASE_ABI < 38
 		setup_udp_tunnel_sock(net, new6, cfg);
 		#else
 		setup_udp_tunnel_sock(net, new6->sk, cfg);

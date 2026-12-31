@@ -1,4 +1,5 @@
 ccflags-y := -D'pr_fmt(fmt)=KBUILD_MODNAME ": " fmt'
+ccflags-y += -include $(src)/compat.h
 ccflags-$(CONFIG_WIREGUARD_DEBUG) += -DDEBUG
 # The trie walks keep a 129-entry node stack (1,032 bytes, IPv6 depth); they are not recursive.
 CFLAGS_allowedips.o += -Wframe-larger-than=1280

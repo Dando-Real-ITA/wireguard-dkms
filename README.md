@@ -73,8 +73,10 @@ Adding and removing peers takes the same time in both (5,000 peers: 0.7 s add, 0
 
 ## DKMS install
 
-Requires Linux 7.0 or later: the sources follow the in-tree driver of 7.0 and use its kernel APIs without compatibility shims. `dkms.conf` sets
-`BUILD_EXCLUSIVE_KERNEL_MIN`, so DKMS skips older kernels instead of failing the build.
+Requires Linux 7.0 or later: the sources follow the in-tree driver of 7.0 and its kernel APIs. Linux 6.8.x (Ubuntu 24.04 LTS) is also supported for testing:
+`compat.h`, force-included only below 7.0, maps the few renamed allocation, timer, workqueue and BLAKE2s APIs, and a handful of `#if` blocks in `device.c` and
+`socket.c` cover changed signatures. Other kernels below 7.0 (6.9–6.19 and older) stop with `#error`. `dkms.conf` sets `BUILD_EXCLUSIVE_KERNEL` to 6.8.x or 7.0+,
+so DKMS skips other kernels instead of failing the build.
 
 Install the prerequisites for your distribution first:
 
@@ -222,6 +224,10 @@ sudo ethtool -N eth0 rx-flow-hash udp6 sdfn
 ```
 
 `sdfn` selects the source and destination IP addresses and both UDP ports.
+Some drivers default to addresses only: ixgbe on Ubuntu 24.04 (6.8) hashed udp6 by `sd`, so a whole peer landed on one RX queue. Between that host (ixgbe 10G,
+module built through `compat.h`) and a 7.0 i40e peer at MTU 1420, switching to `sdfn` raised 16-stream TCP toward the ixgbe host from 3.6–3.8 to 8.5 Gbit/s,
+cut 8-stream UDP loss at 9.5 Gbit/s offered from 55% to 0.03–2.5% (NIC `rx_missed_errors`, not WireGuard drops), and raised the 8-stream integrity run from
+1.7 to 6.5 Gbit/s. All integrity runs, 125 GB in total across both directions and both hash settings, verified without errors.
 IPv6 data packets also carry an outer flow label derived from the inner flow
 hash.
 

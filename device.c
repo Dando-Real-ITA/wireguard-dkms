@@ -308,7 +308,11 @@ static void wg_setup(struct net_device *dev)
 	dev->type = ARPHRD_NONE;
 	dev->flags = IFF_POINTOPOINT | IFF_NOARP;
 	dev->priv_flags |= IFF_NO_QUEUE;
+#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 0, 0)
+	dev->features |= NETIF_F_LLTX;
+#else
 	dev->lltx = true;
+#endif
 	dev->features |= WG_NETDEV_FEATURES;
 	dev->hw_features |= WG_NETDEV_FEATURES;
 	dev->hw_enc_features |= WG_NETDEV_FEATURES;
@@ -326,11 +330,18 @@ static void wg_setup(struct net_device *dev)
 	wg->dev = dev;
 }
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 0, 0)
+static int wg_newlink(struct net *link_net, struct net_device *dev,
+		      struct nlattr *tb[], struct nlattr *data[],
+		      struct netlink_ext_ack *extack)
+{
+#else
 static int wg_newlink(struct net_device *dev,
 		      struct rtnl_newlink_params *params,
 		      struct netlink_ext_ack *extack)
 {
 	struct net *link_net = rtnl_newlink_link_net(params);
+#endif
 	struct wg_device *wg = netdev_priv(dev);
 	int ret = -ENOMEM;
 
@@ -450,9 +461,24 @@ static void __net_exit wg_netns_exit_rtnl(struct net *net, struct list_head *dev
 	}
 }
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 0, 0)
+static void __net_exit wg_netns_exit_batch_rtnl(struct list_head *net_exit_list,
+						struct list_head *dev_kill_list)
+{
+	struct net *net;
+
+	list_for_each_entry(net, net_exit_list, exit_list)
+		wg_netns_exit_rtnl(net, dev_kill_list);
+}
+
+static struct pernet_operations pernet_ops __read_mostly = {
+	.exit_batch_rtnl = wg_netns_exit_batch_rtnl
+};
+#else
 static struct pernet_operations pernet_ops __read_mostly = {
 	.exit_rtnl = wg_netns_exit_rtnl
 };
+#endif
 
 int __init wg_device_init(void)
 {
