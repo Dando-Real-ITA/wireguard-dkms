@@ -80,6 +80,8 @@ struct wg_device {
 	struct mutex device_update_lock, socket_update_lock;
 	struct list_head device_list, peer_list;
 	atomic_t handshake_queue_len;
+	/* Peers not yet freed; wg_destruct() waits for zero. */
+	atomic_t peers_alive;
 	unsigned int num_peers, device_update_gen;
 	u32 fwmark;
 	u16 incoming_port;

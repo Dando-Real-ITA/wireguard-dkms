@@ -161,8 +161,11 @@ static netdev_tx_t wg_xmit(struct sk_buff *skb, struct net_device *dev)
 		goto err;
 	}
 
+	/* One RCU-BH section instead of a peer reference per packet. */
+	rcu_read_lock_bh();
 	peer = wg_allowedips_lookup_dst(&wg->peer_allowedips, skb);
-	if (unlikely(!peer)) {
+	if (unlikely(!peer || READ_ONCE(peer->is_dead))) {
+		rcu_read_unlock_bh();
 		ret = -ENOKEY;
 		if (skb->protocol == htons(ETH_P_IP))
 			net_dbg_ratelimited("%s: No peer has allowed IPs matching %pI4\n",
@@ -236,11 +239,11 @@ static netdev_tx_t wg_xmit(struct sk_buff *skb, struct net_device *dev)
 			wg_packet_stage_packets(peer, i, staged_heads[i]);
 	}
 
-	wg_peer_put(peer);
+	rcu_read_unlock_bh();
 	return NETDEV_TX_OK;
 
 err_peer:
-	wg_peer_put(peer);
+	rcu_read_unlock_bh();
 err_icmp:
 	if (skb->protocol == htons(ETH_P_IP))
 		icmp_ndo_send(skb, ICMP_DEST_UNREACH, ICMP_HOST_UNREACH, 0);
@@ -277,7 +280,11 @@ static void wg_destruct(struct net_device *dev)
 	wg_packet_queue_free(&wg->handshake_queue, true);
 	wg_packet_queue_free(&wg->decrypt_queue, false);
 	wg_packet_queue_free(&wg->encrypt_queue, false);
-	rcu_barrier(); /* Wait for all the peers to be actually freed. */
+	/* Peer and keypair releases are deferred by percpu_ref_kill() and can
+	 * chain several RCU callbacks, which one rcu_barrier() would not cover.
+	 */
+	wait_var_event(&wg->peers_alive, !atomic_read(&wg->peers_alive));
+	rcu_barrier();
 	wg_ratelimiter_uninit();
 	memzero_explicit(&wg->static_identity, sizeof(wg->static_identity));
 	kvfree(wg->index_hashtable);

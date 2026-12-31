@@ -95,18 +95,38 @@ void wg_noise_handshake_clear(struct noise_handshake *handshake)
 	up_write(&handshake->lock);
 }
 
+static void keypair_release(struct percpu_ref *ref);
+
+/* The keypair holds a peer reference: its release can run from an RCU
+ * callback after percpu_ref_kill(), later than peer removal, and still uses
+ * the peer.
+ */
 static struct noise_keypair *keypair_create(struct wg_peer *peer)
 {
 	struct noise_keypair *keypair = kvzalloc(sizeof(*keypair), GFP_KERNEL);
 
 	if (unlikely(!keypair))
 		return NULL;
+	if (unlikely(percpu_ref_init(&keypair->refcount, keypair_release, 0,
+				     GFP_KERNEL))) {
+		kvfree(keypair);
+		return NULL;
+	}
 	spin_lock_init(&keypair->receiving_counter.lock);
 	keypair->internal_id = atomic64_inc_return(&keypair_counter);
 	keypair->entry.type = INDEX_HASHTABLE_KEYPAIR;
-	keypair->entry.peer = peer;
-	kref_init(&keypair->refcount);
+	keypair->entry.peer = wg_peer_get(peer);
 	return keypair;
+}
+
+/* For a keypair that never entered a slot, so has no other references. */
+static void keypair_destroy_unused(struct noise_keypair *keypair)
+{
+	struct wg_peer *peer = keypair->entry.peer;
+
+	percpu_ref_exit(&keypair->refcount);
+	kvfree_sensitive(keypair, sizeof(*keypair));
+	wg_peer_put(peer);
 }
 
 static void keypair_free_rcu(struct rcu_head *rcu)
@@ -114,39 +134,55 @@ static void keypair_free_rcu(struct rcu_head *rcu)
 	struct noise_keypair *keypair =
 		container_of(rcu, struct noise_keypair, rcu);
 
+	percpu_ref_exit(&keypair->refcount);
 	kvfree_sensitive(keypair, sizeof(*keypair));
 }
 
-static void keypair_free_kref(struct kref *kref)
+static void keypair_release(struct percpu_ref *ref)
 {
 	struct noise_keypair *keypair =
-		container_of(kref, struct noise_keypair, refcount);
+		container_of(ref, struct noise_keypair, refcount);
+	struct wg_peer *peer = keypair->entry.peer;
 
 	net_dbg_ratelimited("%s: Keypair %llu destroyed for peer %llu\n",
 			    keypair->entry.peer->device->dev->name,
 			    keypair->internal_id,
 			    keypair->entry.peer->internal_id);
-	wg_index_hashtable_remove(keypair->entry.peer->device->index_hashtable,
+	wg_index_hashtable_remove(peer->device->index_hashtable,
 				  &keypair->entry);
 	call_rcu(&keypair->rcu, keypair_free_rcu);
+	wg_peer_put(peer);
 }
 
+/* unreference_now is set exactly when the keypair leaves its slot in
+ * noise_keypairs, which drops the base reference.
+ */
 void wg_noise_keypair_put(struct noise_keypair *keypair, bool unreference_now)
 {
 	if (unlikely(!keypair))
 		return;
-	if (unlikely(unreference_now))
+	if (unlikely(unreference_now)) {
 		wg_index_hashtable_remove(
 			keypair->entry.peer->device->index_hashtable,
 			&keypair->entry);
-	kref_put(&keypair->refcount, keypair_free_kref);
+		percpu_ref_kill(&keypair->refcount);
+	} else {
+		percpu_ref_put(&keypair->refcount);
+	}
+}
+
+void wg_noise_keypair_put_many(struct noise_keypair *keypair, unsigned int count)
+{
+	if (unlikely(!keypair || !count))
+		return;
+	percpu_ref_put_many(&keypair->refcount, count);
 }
 
 struct noise_keypair *wg_noise_keypair_get(struct noise_keypair *keypair)
 {
 	RCU_LOCKDEP_WARN(!rcu_read_lock_bh_held(),
 		"Taking noise keypair reference without holding the RCU BH read lock");
-	if (unlikely(!keypair || !kref_get_unless_zero(&keypair->refcount)))
+	if (unlikely(!keypair || !percpu_ref_tryget(&keypair->refcount)))
 		return NULL;
 	return keypair;
 }
@@ -845,7 +881,7 @@ bool wg_noise_handshake_begin_session(struct noise_handshake *handshake,
 	if (unlikely(READ_ONCE(container_of(handshake, struct wg_peer,
 					    handshake)->is_dead))) {
 		rcu_read_unlock_bh();
-		kvfree_sensitive(new_keypair, sizeof(*new_keypair));
+		keypair_destroy_unused(new_keypair);
 		goto out;
 	}
 	add_new_keypair(keypairs, new_keypair);

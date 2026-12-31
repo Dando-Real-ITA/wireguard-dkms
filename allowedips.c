@@ -121,7 +121,7 @@ static struct allowedips_node *find_node(struct allowedips_node *trie, u8 bits,
 	return found;
 }
 
-/* Returns a strong reference to a peer */
+/* Returns a peer without taking a reference: see wg_allowedips_lookup_dst(). */
 static struct wg_peer *lookup(struct allowedips_node __rcu *root, u8 bits,
 			      const void *be_ip)
 {
@@ -133,13 +133,9 @@ static struct wg_peer *lookup(struct allowedips_node __rcu *root, u8 bits,
 	swap_endian(ip, be_ip, bits);
 
 	rcu_read_lock_bh();
-retry:
 	node = find_node(rcu_dereference_bh(root), bits, ip);
-	if (node) {
-		peer = wg_peer_get_maybe_zero(rcu_dereference_bh(node->peer));
-		if (!peer)
-			goto retry;
-	}
+	if (node)
+		peer = rcu_dereference_bh(node->peer);
 	rcu_read_unlock_bh();
 	return peer;
 }
@@ -425,7 +421,11 @@ int wg_allowedips_read_node(struct allowedips_node *node, u8 ip[16], u8 *cidr)
 	return node->bitlen == 32 ? AF_INET : AF_INET6;
 }
 
-/* Returns a strong reference to a peer */
+/* Returns a peer without taking a reference. The caller must hold
+ * rcu_read_lock_bh() across the call and every use of the peer, and check
+ * is_dead: peer removal sets it, then waits with synchronize_net() before
+ * dropping the peer's base reference.
+ */
 struct wg_peer *wg_allowedips_lookup_dst(struct allowedips *table,
 					 struct sk_buff *skb)
 {

@@ -47,7 +47,7 @@ void wg_allowedips_remove_by_peer(struct allowedips *table,
 /* The ip input pointer should be __aligned(__alignof(u64))) */
 int wg_allowedips_read_node(struct allowedips_node *node, u8 ip[16], u8 *cidr);
 
-/* Returns a strong reference to a peer. */
+/* Returns a peer without a reference; see allowedips.c. */
 struct wg_peer *wg_allowedips_lookup_dst(struct allowedips *table,
 					 struct sk_buff *skb);
 

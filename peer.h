@@ -13,7 +13,7 @@
 #include <linux/types.h>
 #include <linux/netfilter.h>
 #include <linux/spinlock.h>
-#include <linux/kref.h>
+#include <linux/percpu-refcount.h>
 #include <linux/rcupdate.h>
 #include <linux/u64_stats_sync.h>
 #include <net/dst_cache.h>
@@ -144,7 +144,10 @@ struct wg_peer {
 	bool timer_need_another_keepalive;
 	bool sent_lastminute_handshake;
 	struct timespec64 walltime_last_handshake;
-	struct kref refcount;
+	/* Per-CPU while live, so packet paths take and drop references without
+	 * sharing a cache line; peer removal kills it (see peer.c).
+	 */
+	struct percpu_ref refcount;
 	struct rcu_head rcu;
 	struct list_head peer_list;
 	struct list_head allowedips_list;
@@ -159,10 +162,11 @@ struct wg_peer *wg_peer_create(struct wg_device *wg,
 struct wg_peer *__must_check wg_peer_get_maybe_zero(struct wg_peer *peer);
 static inline struct wg_peer *wg_peer_get(struct wg_peer *peer)
 {
-	kref_get(&peer->refcount);
+	percpu_ref_get(&peer->refcount);
 	return peer;
 }
 void wg_peer_put(struct wg_peer *peer);
+void wg_peer_put_many(struct wg_peer *peer, unsigned int count);
 void wg_peer_remove(struct wg_peer *peer);
 void wg_peer_remove_all(struct wg_device *wg);
 void wg_peer_rx_batch_done(struct wg_peer *peer);

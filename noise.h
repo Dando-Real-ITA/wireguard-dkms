@@ -13,7 +13,7 @@
 #include <linux/atomic.h>
 #include <linux/rwsem.h>
 #include <linux/mutex.h>
-#include <linux/kref.h>
+#include <linux/percpu-refcount.h>
 
 struct noise_replay_counter {
 	u64 counter;
@@ -35,7 +35,8 @@ struct noise_keypair {
 	struct noise_replay_counter receiving_counter;
 	__le32 remote_index;
 	bool i_am_the_initiator;
-	struct kref refcount;
+	/* Per-CPU while in a keypair slot; leaving the slot kills it. */
+	struct percpu_ref refcount;
 	struct rcu_head rcu;
 	u64 internal_id;
 };
@@ -105,6 +106,7 @@ static inline void wg_noise_reset_last_sent_handshake(atomic64_t *handshake_ns)
 }
 
 void wg_noise_keypair_put(struct noise_keypair *keypair, bool unreference_now);
+void wg_noise_keypair_put_many(struct noise_keypair *keypair, unsigned int count);
 struct noise_keypair *wg_noise_keypair_get(struct noise_keypair *keypair);
 void wg_noise_keypairs_clear(struct noise_keypairs *keypairs);
 bool wg_noise_received_with_keypair(struct noise_keypairs *keypairs,

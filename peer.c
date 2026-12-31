@@ -11,7 +11,6 @@
 #include "noise.h"
 #include "socket.h"
 
-#include <linux/kref.h>
 #include <linux/lockdep.h>
 #include <linux/rcupdate.h>
 #include <linux/list.h>
@@ -19,6 +18,8 @@
 #include <linux/log2.h>
 
 static struct kmem_cache *peer_cache;
+
+static void peer_release(struct percpu_ref *ref);
 static atomic64_t peer_counter = ATOMIC64_INIT(0);
 
 static void peer_rx_shards_maybe_enable(struct wg_peer *peer)
@@ -107,6 +108,9 @@ struct wg_peer *wg_peer_create(struct wg_device *wg,
 				  sizeof(*peer->tx_shards), GFP_KERNEL);
 	if (unlikely(!peer->tx_shards))
 		goto err;
+	if (unlikely(percpu_ref_init(&peer->refcount, peer_release, 0,
+				     GFP_KERNEL)))
+		goto err_shards;
 	peer->rx_shard_target_count =
 		rounddown_pow_of_two(min_t(unsigned int, WG_RX_MAX_SHARDS,
 					   num_online_cpus()));
@@ -151,7 +155,6 @@ struct wg_peer *wg_peer_create(struct wg_device *wg,
 		skb_queue_head_init(&peer->staged_packet_queues[i]);
 	}
 	skb_queue_head_init(&peer->rx_shard0.queue);
-	kref_init(&peer->refcount);
 	wg_noise_reset_last_sent_handshake(&peer->last_sent_handshake);
 	set_bit(NAPI_STATE_NO_BUSY_POLL, &peer->rx_shard0.napi.state);
 	netif_napi_add(wg->dev, &peer->rx_shard0.napi, wg_packet_rx_poll);
@@ -161,9 +164,12 @@ struct wg_peer *wg_peer_create(struct wg_device *wg,
 	INIT_LIST_HEAD(&peer->allowedroutes_list);
 	wg_pubkey_hashtable_add(wg->peer_hashtable, peer);
 	++wg->num_peers;
+	atomic_inc(&wg->peers_alive);
 	pr_debug("%s: Peer %llu created\n", wg->dev->name, peer->internal_id);
 	return peer;
 
+err_shards:
+	kfree(peer->tx_shards);
 err:
 	kmem_cache_free(peer_cache, peer);
 	return ERR_PTR(ret);
@@ -173,7 +179,7 @@ struct wg_peer *wg_peer_get_maybe_zero(struct wg_peer *peer)
 {
 	RCU_LOCKDEP_WARN(!rcu_read_lock_bh_held(),
 			 "Taking peer reference without holding the RCU read lock");
-	if (unlikely(!peer || !kref_get_unless_zero(&peer->refcount)))
+	if (unlikely(!peer || !percpu_ref_tryget(&peer->refcount)))
 		return NULL;
 	return peer;
 }
@@ -264,7 +270,10 @@ static void peer_remove_after_dead(struct wg_peer *peer)
 	 */
 
 	--peer->device->num_peers;
-	wg_peer_put(peer);
+	/* Drops the base reference; peer_release() runs once the per-CPU
+	 * counts are folded and every other reference is gone.
+	 */
+	percpu_ref_kill(&peer->refcount);
 }
 
 /* We have a separate "remove" function make sure that all active places where
@@ -304,6 +313,7 @@ void wg_peer_remove_all(struct wg_device *wg)
 static void rcu_release(struct rcu_head *rcu)
 {
 	struct wg_peer *peer = container_of(rcu, struct wg_peer, rcu);
+	struct wg_device *wg = peer->device;
 	struct wg_endpoint_state *endpoint_state;
 	unsigned int i;
 
@@ -319,17 +329,23 @@ static void rcu_release(struct rcu_head *rcu)
 		kfree(peer->rx_shards_extra);
 	}
 	kfree(peer->tx_shards);
+	percpu_ref_exit(&peer->refcount);
 
 	/* The final zeroing takes care of clearing any remaining handshake key
 	 * material and other potentially sensitive information.
 	 */
 	memzero_explicit(peer, sizeof(*peer));
 	kmem_cache_free(peer_cache, peer);
+	if (atomic_dec_and_test(&wg->peers_alive))
+		wake_up_var(&wg->peers_alive);
 }
 
-static void kref_release(struct kref *refcount)
+/* Can run from an RCU callback after percpu_ref_kill(), so it may outlive
+ * peer removal; wg_destruct() waits for peers_alive before freeing the device.
+ */
+static void peer_release(struct percpu_ref *ref)
 {
-	struct wg_peer *peer = container_of(refcount, struct wg_peer, refcount);
+	struct wg_peer *peer = container_of(ref, struct wg_peer, refcount);
 	struct endpoint endpoint;
 
 	wg_socket_get_peer_endpoint(peer, &endpoint);
@@ -356,7 +372,14 @@ void wg_peer_put(struct wg_peer *peer)
 {
 	if (unlikely(!peer))
 		return;
-	kref_put(&peer->refcount, kref_release);
+	percpu_ref_put(&peer->refcount);
+}
+
+void wg_peer_put_many(struct wg_peer *peer, unsigned int count)
+{
+	if (unlikely(!peer || !count))
+		return;
+	percpu_ref_put_many(&peer->refcount, count);
 }
 
 int __init wg_peer_init(void)

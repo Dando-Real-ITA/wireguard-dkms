@@ -482,8 +482,26 @@ static bool __init wg_packet_tx_order_selftest(void)
 }
 #endif
 
+/* State of one TX worker run. Each job holds a keypair and a peer reference;
+ * they are dropped together for consecutive jobs of the same keypair.
+ */
+struct wg_tx_run {
+	struct wg_tx_clock clock;
+	struct noise_keypair *put_keypair;
+	unsigned int put_count;
+};
+
+static void wg_tx_run_put(struct wg_tx_shard *shard, struct wg_tx_run *run)
+{
+	wg_noise_keypair_put_many(run->put_keypair, run->put_count);
+	wg_peer_put_many(shard->peer, run->put_count);
+	run->put_keypair = NULL;
+	run->put_count = 0;
+}
+
 static void wg_packet_tx_job_done(struct wg_tx_shard *shard,
-				  struct sk_buff *first, enum packet_state state)
+				  struct sk_buff *first, enum packet_state state,
+				  struct wg_tx_run *run)
 {
 	struct wg_peer *peer = shard->peer;
 	struct noise_keypair *keypair = PACKET_CB(first)->keypair;
@@ -497,23 +515,25 @@ static void wg_packet_tx_job_done(struct wg_tx_shard *shard,
 		kfree_skb_list(first);
 	}
 
-	wg_noise_keypair_put(keypair, false);
-	wg_peer_put(peer);
+	if (run->put_keypair != keypair)
+		wg_tx_run_put(shard, run);
+	run->put_keypair = keypair;
+	++run->put_count;
 }
 
 static void wg_packet_tx_send_job(struct wg_tx_shard *shard,
 				  struct sk_buff *skb, enum packet_state state,
-				  struct wg_tx_clock *clock, bool bypassed)
+				  struct wg_tx_run *run, bool bypassed)
 {
 	if (READ_ONCE(tx_stats_enable)) {
 		if (bypassed)
 			this_cpu_inc(wg_tx_stats[WG_TX_STAT_BYPASSED]);
 		this_cpu_inc(wg_tx_stats[WG_TX_STAT_JOBS]);
 		this_cpu_inc(wg_tx_stats[WG_TX_STAT_WAIT +
-			min_t(unsigned int, fls(wg_tx_waited_us(skb, clock)),
+			min_t(unsigned int, fls(wg_tx_waited_us(skb, &run->clock)),
 			      WG_TX_WAIT_BUCKETS - 1)]);
 	}
-	wg_packet_tx_job_done(shard, skb, state);
+	wg_packet_tx_job_done(shard, skb, state, run);
 }
 
 /* Called with the head still encrypting. Walks the queue behind it and sends
@@ -522,7 +542,7 @@ static void wg_packet_tx_send_job(struct wg_tx_shard *shard,
  */
 static bool wg_packet_tx_lookahead(struct wg_tx_shard *shard,
 				   struct sk_buff *head,
-				   struct wg_tx_clock *clock)
+				   struct wg_tx_run *run)
 {
 	u32 blocked = PACKET_CB(head)->tx_flow_mask;
 	struct prev_queue_cursor cur;
@@ -550,7 +570,7 @@ static bool wg_packet_tx_lookahead(struct wg_tx_shard *shard,
 			continue;
 		}
 		wg_prev_queue_cursor_unlink(&shard->queue, &cur);
-		wg_packet_tx_send_job(shard, skb, state, clock,
+		wg_packet_tx_send_job(shard, skb, state, run,
 				      state == PACKET_STATE_CRYPTED);
 		sent = true;
 	}
@@ -566,22 +586,26 @@ void wg_packet_tx_worker(struct work_struct *work)
 {
 	struct wg_tx_shard *shard = container_of(work, struct wg_tx_shard, work);
 	enum packet_state state;
-	struct wg_tx_clock clock = { };
+	struct wg_tx_run run = { };
 	struct sk_buff *first;
 
 	while ((first = wg_prev_queue_peek(&shard->queue)) != NULL) {
 		state = atomic_read_acquire(&PACKET_CB(first)->state);
 		if (state == PACKET_STATE_UNCRYPTED) {
-			if (!wg_packet_tx_lookahead(shard, first, &clock))
-				return;
+			if (!wg_packet_tx_lookahead(shard, first, &run))
+				break;
 		} else {
 			wg_prev_queue_drop_peeked(&shard->queue);
-			wg_packet_tx_send_job(shard, first, state, &clock, false);
+			wg_packet_tx_send_job(shard, first, state, &run, false);
 		}
-		if (need_resched())
+		if (need_resched()) {
+			wg_tx_run_put(shard, &run);
 			cond_resched();
+		}
 	}
-	WRITE_ONCE(shard->flows_seen, 0);
+	if (!first)
+		WRITE_ONCE(shard->flows_seen, 0);
+	wg_tx_run_put(shard, &run);
 }
 
 void wg_packet_encrypt_worker(struct work_struct *work)

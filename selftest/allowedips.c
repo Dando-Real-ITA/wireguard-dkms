@@ -277,7 +277,6 @@ static __init bool randomized_test(void)
 			pr_err("allowedips random self-test malloc: FAIL\n");
 			goto free;
 		}
-		kref_init(&peers[i]->refcount);
 		INIT_LIST_HEAD(&peers[i]->allowedips_list);
 	}
 
@@ -451,7 +450,6 @@ static __init struct wg_peer *init_peer(void)
 
 	if (!peer)
 		return NULL;
-	kref_init(&peer->refcount);
 	INIT_LIST_HEAD(&peer->allowedips_list);
 	return peer;
 }

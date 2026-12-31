@@ -11,6 +11,8 @@
 #include "cookie.h"
 #include "socket.h"
 
+#include <linux/bitmap.h>
+#include <linux/hash.h>
 #include <linux/ip.h>
 #include <linux/ipv6.h>
 #include <linux/slab.h>
@@ -502,6 +504,7 @@ packet_processed:
  * blocked by an undecrypted head; bounds the walk so it stays O(1) per call.
  */
 #define WG_RX_SCAN_LOOKAHEAD 64
+#define WG_RX_BLOCKED_BITS 1024
 
 /* The stock replay bitmap is exact in any validation order, so shards can
  * validate concurrently. A packet left more than a window behind by other
@@ -527,9 +530,11 @@ static unsigned int wg_packet_rx_dequeue_ready(struct wg_peer *peer,
 					       bool *counter_valid,
 					       unsigned int limit)
 {
-	u32 blocked_hashes[WG_MAX_SRC_PORTS];
-	unsigned int blocked_count = 0, batch_count = 0, scanned = 0, i;
-	bool blocked_overflow = false;
+	/* Flows with an undecrypted packet ahead. A hash collision only defers a
+	 * ready packet to the next poll, which keeps per-flow order.
+	 */
+	DECLARE_BITMAP(blocked, WG_RX_BLOCKED_BITS);
+	unsigned int batch_count = 0, scanned = 0, bit, i;
 	struct sk_buff *skb;
 	struct noise_keypair *keypair = NULL;
 	enum packet_state state;
@@ -548,6 +553,7 @@ retry:
 		}
 	}
 
+	bitmap_zero(blocked, WG_RX_BLOCKED_BITS);
 	spin_lock(&shard->queue.lock);
 	skb_queue_walk(&shard->queue, skb) {
 		if (++scanned > limit + WG_RX_SCAN_LOOKAHEAD)
@@ -558,27 +564,13 @@ retry:
 				batch[batch_count++] = skb;
 			break;
 		}
+		bit = hash_32(PACKET_CB(skb)->rx_flow_hash,
+			      ilog2(WG_RX_BLOCKED_BITS));
 		if (state == PACKET_STATE_UNCRYPTED) {
-			for (i = 0; i < blocked_count; ++i) {
-				if (blocked_hashes[i] == PACKET_CB(skb)->rx_flow_hash)
-					break;
-			}
-			if (i == blocked_count) {
-				if (blocked_count < ARRAY_SIZE(blocked_hashes))
-					blocked_hashes[blocked_count++] =
-						PACKET_CB(skb)->rx_flow_hash;
-				else
-					blocked_overflow = true;
-			}
+			__set_bit(bit, blocked);
 			continue;
 		}
-		if (blocked_overflow)
-			continue;
-		for (i = 0; i < blocked_count; ++i) {
-			if (blocked_hashes[i] == PACKET_CB(skb)->rx_flow_hash)
-				break;
-		}
-		if (i != blocked_count)
+		if (test_bit(bit, blocked))
 			continue;
 		if (!batch_count)
 			keypair = PACKET_CB(skb)->keypair;
@@ -819,13 +811,15 @@ int wg_packet_rx_poll(struct napi_struct *napi, int budget)
 			free = false;
 
 next:
-			wg_noise_keypair_put(keypair, false);
-			wg_peer_put(peer);
 			if (unlikely(free))
 				dev_kfree_skb(skb);
-
-			++work_done;
 		}
+		/* Each packet holds a keypair and a peer reference, and a batch
+		 * shares one keypair (see wg_packet_rx_dequeue_ready()).
+		 */
+		wg_noise_keypair_put_many(keypair, batch_count);
+		wg_peer_put_many(peer, batch_count);
+		work_done += batch_count;
 		if (unlikely(READ_ONCE(peer->rx_shard_count) == 1))
 			wg_peer_rx_batch_done(peer);
 	}

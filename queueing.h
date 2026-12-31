@@ -489,12 +489,15 @@ static inline int wg_queue_enqueue_per_device_and_rx_peer(
 	return 0;
 }
 
+/* No reference is taken here although the job can be freed, and its peer
+ * reference dropped, as soon as the state is set: callers run either in a
+ * crypt worker, which peer removal flushes before dropping the peer's base
+ * reference, or in an RCU-BH section that saw !is_dead, which removal waits
+ * for with synchronize_net(). Either way the peer outlives this call.
+ */
 static inline void wg_queue_enqueue_per_peer_tx(struct sk_buff *skb, enum packet_state state)
 {
-	/* We take a reference, because as soon as we call atomic_set, the
-	 * peer can be freed from below us.
-	 */
-	struct wg_peer *peer = wg_peer_get(PACKET_PEER(skb));
+	struct wg_peer *peer = PACKET_PEER(skb);
 	struct wg_tx_shard *shard = &peer->tx_shards[PACKET_CB(skb)->tx_shard];
 	/* Fixed per shard, not moved off busy CPUs: a moved worker kept landing on
 	 * CPUs running encryption and waited about 1 ms for its turn there.
@@ -503,15 +506,12 @@ static inline void wg_queue_enqueue_per_peer_tx(struct sk_buff *skb, enum packet
 
 	atomic_set_release(&PACKET_CB(skb)->state, state);
 	queue_work_on(cpu, peer->device->packet_crypt_wq, &shard->work);
-	wg_peer_put(peer);
 }
 
+/* See wg_queue_enqueue_per_peer_tx() for why no reference is taken. */
 static inline void wg_queue_enqueue_per_peer_rx(struct sk_buff *skb, enum packet_state state)
 {
-	/* We take a reference, because as soon as we call atomic_set, the
-	 * peer can be freed from below us.
-	 */
-	struct wg_peer *peer = wg_peer_get(PACKET_PEER(skb));
+	struct wg_peer *peer = PACKET_PEER(skb);
 	struct wg_rx_shard *shard =
 		PACKET_CB(skb)->rx_shard ?
 		&peer->rx_shards_extra[PACKET_CB(skb)->rx_shard - 1] :
@@ -519,7 +519,6 @@ static inline void wg_queue_enqueue_per_peer_rx(struct sk_buff *skb, enum packet
 
 	atomic_set_release(&PACKET_CB(skb)->state, state);
 	napi_schedule(&shard->napi);
-	wg_peer_put(peer);
 }
 
 #ifdef DEBUG

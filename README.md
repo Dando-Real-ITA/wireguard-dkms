@@ -19,6 +19,12 @@ The wire format and handshake are unchanged. The netlink extensions are additive
   - [Larger replay window](#replay-window-memory): 131,008 packets instead of 8,128, to tolerate more reordering from parallel decryption and multipath.
   - [Larger, packet-counted queues](#queue-limits-and-memory) instead of the stock 1,024-packet per-peer queues, which overflowed silently under load.
   - [Timer coalescing](#timer-coalescing): per-packet timer updates batched to at most one every 250 ms per peer.
+  - No shared atomic operations for references per packet: peer and keypair reference counts are per-CPU (`percpu_ref`) instead of one shared `kref`,
+    the transmit route lookup and the per-peer queue handoff take no peer reference (RCU protects them), and the TX worker and RX poll release
+    references once per batch. RX delivery tracks flows blocked by an undecrypted packet in a hashed bitmap instead of a linear list (see
+    [Flow-sharded RX](#flow-sharded-rx)). On one 32-CPU host (`tools/fwd-bench.sh`), forwarding 64 B packets across 1,000 flows rose 9–28% at 4–16
+    generator threads (8 threads: 0.92 → 1.09 Mpps, 16 threads: 1.05 → 1.31 Mpps); single-flow rates and TCP did not change beyond noise.
+    Removing 5,000 peers takes slightly longer (about 0.5 s instead of 0.4 s; deleting the interface about 51 s instead of 50 s).
 
 1.2.8 on both ends: 16-vCPU VMware VM ↔ 32-CPU host (i40e) over 10 GbE, through a router VM on the same ESXi host, tunnel MTU 1420, iperf3 over IPv6,
 10 s runs, received Gbit/s. UDP is paced to 9.5 Gbit/s total on the wire (8.35 Gbit/s payload) so the sender's own NIC queue does not overflow:
@@ -253,7 +259,9 @@ packet that other shards leave more than a full window behind is rejected as
 too old, exactly as if it had arrived that late, and counted in `rx_dropped`.
 Ready packets using the same keypair are replay-checked in bounded groups, so
 normal batches amortize replay-counter lock acquisition across packets while
-retaining individual accept/reject decisions.
+retaining individual accept/reject decisions. Delivery marks flows that have an
+undecrypted packet ahead in a 1,024-bit bitmap indexed by the flow hash; a
+collision only holds a ready packet until the next poll, so order is kept.
 
 Decryption prefers the CPU that received the packet while its crypto ring keeps emptying. A ring that keeps emptying does not show that the CPU has
 time to spare: a NAPI CPU can be 95% busy and still keep up. So when a CPU's busy time reaches `busy_spread_pct`, it hands off one more eighth of its
@@ -338,5 +346,5 @@ event bit without locking, and applies all pending timer updates for a peer in o
 
 ## Testing
 
-Test scripts (kernel <-> kernel and kernel <-> wireguard-go matrices, remote-peer throughput and timer tests, and a TCP data-integrity harness) are in
-[tools/](tools/README.md).
+Test scripts (kernel <-> kernel and kernel <-> wireguard-go matrices, remote-peer throughput and timer tests, a same-host forwarding/Mpps benchmark, and a
+TCP data-integrity harness) are in [tools/](tools/README.md).
