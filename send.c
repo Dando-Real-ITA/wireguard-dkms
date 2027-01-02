@@ -303,6 +303,203 @@ enum {
 	WG_TX_CHANNEL_QUEUE_MAX = 4096
 };
 
+static int wg_udp_gso __read_mostly = 1;
+module_param_named(udp_gso, wg_udp_gso, int, 0644);
+MODULE_PARM_DESC(udp_gso,
+		 "Send each run of encrypted packets of one inner flow as one UDP GSO packet: 0 never, 1 when the outer route's device does UDP segmentation offload, 2 always");
+
+/* UDP payload of one GSO packet: its IPv4 total or IPv6 payload length must fit
+ * in 16 bits.
+ */
+#define WG_GSO_MAX_BYTES (65535 - sizeof(struct iphdr) - sizeof(struct udphdr))
+
+/* Per-CPU pages that GSO packets' payloads are copied to, used with BH
+ * disabled. A page is reused once all packets that pointed to it are freed,
+ * which costs neither an allocation nor the zeroing of init_on_alloc.
+ */
+enum { WG_GSO_PAGES = 8, WG_GSO_PAGE_ORDER = 3 };
+
+struct wg_gso_pages {
+	struct page_frag frag;
+	struct page *pages[WG_GSO_PAGES];
+	unsigned int next;
+};
+
+static DEFINE_PER_CPU(struct wg_gso_pages, wg_tx_gso_pages);
+
+void wg_packet_send_uninit(void)
+{
+	struct wg_gso_pages *gp;
+	int cpu, i;
+
+	for_each_possible_cpu(cpu) {
+		gp = per_cpu_ptr(&wg_tx_gso_pages, cpu);
+		for (i = 0; i < WG_GSO_PAGES; ++i) {
+			if (gp->pages[i])
+				put_page(gp->pages[i]);
+			gp->pages[i] = NULL;
+		}
+		gp->frag.page = NULL;
+	}
+}
+
+/* Makes room for at least sz bytes at gp->frag: in the current page, in a
+ * page no packet uses any more, or in a new one that replaces the oldest.
+ */
+static bool wg_gso_pages_refill(struct wg_gso_pages *gp, unsigned int sz)
+{
+	struct page *page;
+	unsigned int i;
+
+	if (gp->frag.page && gp->frag.offset + sz <= gp->frag.size)
+		return true;
+	for (i = 0; i < WG_GSO_PAGES; ++i) {
+		page = gp->pages[i];
+		if (page && page_ref_count(page) == 1)
+			goto found;
+	}
+	page = alloc_pages(GFP_ATOMIC | __GFP_COMP | __GFP_NOWARN |
+			   __GFP_NORETRY, WG_GSO_PAGE_ORDER);
+	if (unlikely(!page))
+		return false;
+	i = gp->next++ % WG_GSO_PAGES;
+	if (gp->pages[i])
+		put_page(gp->pages[i]);
+	gp->pages[i] = page;
+found:
+	gp->frag.page = page;
+	gp->frag.offset = 0;
+	gp->frag.size = PAGE_SIZE << WG_GSO_PAGE_ORDER;
+	return sz <= gp->frag.size;
+}
+
+/* Returns one UDP GSO packet carrying the count encrypted packets of first,
+ * all gso_size bytes long but the last, or NULL to send them one by one. The
+ * messages are copied to page fragments, so a NIC with UDP segmentation
+ * offload can send it as is. It takes over the packets' socket and truesize:
+ * as a TCP GSO segment's, its destructor runs once the NIC sent it (or the
+ * last of its segments), which keeps TCP small queues' backpressure.
+ */
+static struct sk_buff *wg_tx_gso_build(struct sk_buff *first, unsigned int count,
+				       unsigned int total, unsigned int gso_size)
+{
+	struct wg_gso_pages *gp = this_cpu_ptr(&wg_tx_gso_pages);
+	struct page_frag *pfrag = &gp->frag;
+	unsigned int i, len, room, truesize = 0;
+	struct sk_buff *gso, *skb, *next;
+	u8 *va;
+
+	gso = alloc_skb(SKB_HEADER_LEN, GFP_ATOMIC);
+	if (unlikely(!gso))
+		return NULL;
+	skb_reserve(gso, SKB_HEADER_LEN);
+	/* Each fragment holds whole messages, as many as fit in the page. */
+	for (i = 0, skb = first; skb; ++i) {
+		if (unlikely(i == MAX_SKB_FRAGS ||
+			     !wg_gso_pages_refill(gp, skb->len))) {
+			kfree_skb(gso);
+			return NULL;
+		}
+		va = page_address(pfrag->page) + pfrag->offset;
+		room = pfrag->size - pfrag->offset;
+		for (len = 0; skb && len + skb->len <= room; skb = skb->next) {
+			WARN_ON_ONCE(skb_copy_bits(skb, 0, va + len, skb->len));
+			len += skb->len;
+		}
+		get_page(pfrag->page);
+		skb_fill_page_desc(gso, i, pfrag->page, pfrag->offset, len);
+		pfrag->offset += len;
+		gso->truesize += len;
+	}
+	gso->len = gso->data_len = total;
+	skb_shinfo(gso)->gso_size = gso_size;
+	skb_shinfo(gso)->gso_segs = count;
+	skb_shinfo(gso)->gso_type = SKB_GSO_UDP_L4;
+	/* As udp_send_skb() leaves a UDP GSO packet: the pseudo-header sum is
+	 * set by udp_set_csum(), segments finish theirs.
+	 */
+	gso->ip_summed = CHECKSUM_PARTIAL;
+	gso->csum_start = skb_headroom(gso) - sizeof(struct udphdr);
+	gso->csum_offset = offsetof(struct udphdr, check);
+	skb_copy_hash(gso, first);
+	gso->priority = first->priority;
+	gso->sk = first->sk;
+	gso->destructor = first->destructor;
+	skb_list_walk_safe(first, skb, next) {
+		truesize += skb->truesize;
+		skb->sk = NULL;
+		skb->destructor = NULL;
+		consume_skb(skb);
+	}
+	if (gso->sk)
+		gso->truesize = truesize;
+	return gso;
+}
+
+/* Sends the encrypted packets of list in order. A run of packets of one inner
+ * flow (hash, so outer port and flow label), outer DS field and socket, all of
+ * one length but a shorter last, goes down the stack as one UDP GSO packet:
+ * one route, netfilter and qdisc pass instead of one per packet.
+ */
+static void wg_tx_send_crypted(struct wg_peer *peer, struct sk_buff *list,
+			       u64 *bytes, bool *data_sent)
+{
+	int mode = READ_ONCE(wg_udp_gso);
+	/* Without offload, segmenting after the qdisc costs about what it
+	 * saves, plus the copy.
+	 */
+	bool gso_on = mode > 1 || (mode == 1 && READ_ONCE(peer->tx_uso));
+	struct sk_buff *first, *skb, *last, *gso;
+	unsigned int count, total, len;
+	bool is_keepalive;
+
+	while (list) {
+		first = last = list;
+		len = total = first->len;
+		count = 1;
+		if (gso_on && len > message_data_len(0)) {
+			for (skb = first->next; skb; skb = skb->next) {
+				if (skb->hash != first->hash || skb->len > len ||
+				    skb->len == message_data_len(0) ||
+				    PACKET_CB(skb)->ds != PACKET_CB(first)->ds ||
+				    skb->sk != first->sk ||
+				    skb->destructor != first->destructor ||
+				    total + skb->len > WG_GSO_MAX_BYTES)
+					break;
+				last = skb;
+				total += skb->len;
+				++count;
+				if (skb->len < len)
+					break;
+			}
+		}
+		list = last->next;
+		last->next = NULL;
+		if (count > 1) {
+			u8 ds = PACKET_CB(first)->ds;
+
+			gso = wg_tx_gso_build(first, count, total, len);
+			if (likely(gso)) {
+				if (likely(!wg_socket_send_skb_to_peer(peer, gso, ds, true))) {
+					*bytes += total;
+					*data_sent = true;
+				}
+				continue;
+			}
+		}
+		skb_list_walk_safe(first, skb, last) {
+			skb_mark_not_on_list(skb);
+			len = skb->len;
+			is_keepalive = len == message_data_len(0);
+			if (likely(!wg_socket_send_skb_to_peer(peer, skb,
+					PACKET_CB(skb)->ds, !is_keepalive))) {
+				*bytes += len;
+				*data_sent |= !is_keepalive;
+			}
+		}
+	}
+}
+
 /* Encrypts and sends the count packets of first with keypair, in order, from
  * this CPU, with BH disabled, in the RCU-BH section that read keypair from the
  * peer: that keeps it from being freed. Nonces are reserved at most
@@ -322,9 +519,9 @@ static noinline struct sk_buff *wg_tx_encrypt_send(struct wg_peer *peer,
 {
 	struct net_device *dev = peer->device->dev;
 	struct wg_peer_stats *stats;
-	struct sk_buff *skb = first, *next, *crypted, *out, **tail;
-	unsigned int n, len, dropped = 0;
-	bool is_keepalive, reserved = false, data_sent = false;
+	struct sk_buff *skb = first, *next, *crypted, **tail;
+	unsigned int n, dropped = 0;
+	bool reserved = false, data_sent = false;
 	u64 nonce, bytes = 0;
 
 	while (skb) {
@@ -361,16 +558,7 @@ static noinline struct sk_buff *wg_tx_encrypt_send(struct wg_peer *peer,
 			tail = &skb->next;
 		}
 		*tail = NULL;
-		skb_list_walk_safe(crypted, out, next) {
-			skb_mark_not_on_list(out);
-			len = out->len;
-			is_keepalive = len == message_data_len(0);
-			if (likely(!wg_socket_send_skb_to_peer(peer, out,
-					PACKET_CB(out)->ds, !is_keepalive))) {
-				bytes += len;
-				data_sent |= !is_keepalive;
-			}
-		}
+		wg_tx_send_crypted(peer, crypted, &bytes, &data_sent);
 	}
 	if (unlikely(!reserved))
 		return skb;

@@ -86,6 +86,10 @@ struct wg_peer {
 	 * port does not disable multi-port sending for the peer's lifetime.
 	 */
 	bool tx_single_port;
+	/* Whether the device of the latest data packet's outer route segments
+	 * UDP GSO packets itself (or passes them on, as veth does).
+	 */
+	bool tx_uso;
 	unsigned long tx_single_port_seen;
 	spinlock_t endpoint_lock;
 	struct noise_handshake handshake;

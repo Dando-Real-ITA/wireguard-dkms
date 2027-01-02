@@ -21,6 +21,10 @@ The wire format and handshake are unchanged. The netlink extensions are additive
     (dropping junk and queueing handshakes itself), hashes and hands data packets over, so NICs with fewer
     RSS queues than CPUs, or that hash UDP by addresses only, still use every CPU for WireGuard: the channel hash is the module's own, of the outer
     addresses and ports.
+  - Outer UDP GSO (`udp_gso`): a TX channel sends a run of same-size encrypted packets of one flow as one UDP GSO packet (up to 64 KB), so the
+    route, netfilter, qdisc and driver run once per run instead of per packet. By default only towards a route whose device segments UDP in
+    hardware (USO): segmenting in software costs the sending CPU more than it saves (see [TX Channels](#tx-channels)). Outer UDP GRO (`udp_gro`,
+    on by default) lets the receiving NIC's GRO merge an outer flow's packets, so IP and UDP receive run once per merged packet.
   - [Larger replay window](#replay-window-memory): 131,008 packets instead of 8,128, to tolerate more reordering from parallel decryption and multipath.
   - [Larger, packet-counted queues](#queue-limits-and-memory) instead of the stock 1,024-packet per-peer queues, which overflowed silently under load.
   - [Timer coalescing](#timer-coalescing): per-packet timer updates batched to at most one every 250 ms per peer.
@@ -56,6 +60,20 @@ The wire format and handshake are unchanged. The netlink extensions are additive
       packet of about 47 segments, about 650 packets per sender before another takes over. Steering only added the ACK work to the encrypting CPU,
       already the limit: against lumen1, one stream sent from here 3.94–4.00 → 3.33–3.46 Gbit/s (3 paired runs), 8 streams link-bound unchanged
       with ~20% more receive CPU; forwarded traffic unaffected.
+  - Outer UDP GSO and GRO (16-vCPU VMware VM, vmxnet3 without USO, ↔ 32-CPU host over 10 GbE; iperf3 over the tunnel, 20 s):
+    - GSO forced on (`udp_gso=2`) vs off, sent from the VM: one TCP stream 3.76–3.82 vs 3.71–3.97 Gbit/s, one 1300 B UDP stream 3.87–3.93 vs
+      4.21–4.25 Gbit/s. The sends per packet fell about 8× (0.64M instead of 5.3M per run between two netns), but the kernel then segments in
+      software after the qdisc, on the same encrypting CPU: `skb_segment`, one skb allocation per segment and driver work outweighed the saved
+      route and qdisc passes. Hence the default (`udp_gso=1`) uses GSO only where the outgoing device has hardware USO (the i40e host does;
+      not yet measured there). Between two netns over veth, which pass GSO packets through, one 64 B UDP stream went from 176–239 to 578 kpps.
+    - Under `tc netem` reordering or delay, a GSO packet is delayed as a whole, up to 45 messages at a time, so reorder tests show many more TCP
+      retransmits (2.6M instead of 111k in `integrity-reorder`); this is the emulation acting per skb, not reordering within a flow.
+    - GRO (`udp_gro=1`) receiving from the host on the VM (vmxnet3 GRO on): the UDP layer ran 45k instead of 1.57M times per 6 s (about 35 packets
+      per merged one), but throughput did not change: one stream TCP 2.93 → 2.91, UDP 2.98 → 2.83 Gbit/s; 8 streams TCP 8.20–8.65 → 8.35–8.56,
+      UDP 7.06–7.96 → 7.56–7.91 Gbit/s. The receiving CPU spends the saving on re-splitting the merged packets (`skb_segment`, allocations,
+      copies) and on the UDP checksum that GRO verifies. The kernel splits them before handing them to a tunnel socket (`udp_unexpected_gso()`),
+      so they cannot be passed whole to the channel CPU. On by default, pending measurement on 10 GbE+ hosts (i40e) with NIC GRO on;
+      it has no effect where the NIC's GRO is off.
   - Packets already behind the replay window are dropped before decryption instead of after. The window only moves forward, so they would be
     rejected anyway; decrypting them first let an overloaded CPU that fell a window behind spend all its time on packets it then rejected.
   - Tried and rejected: sending from whichever CPU finished encryption, and delivering from the CPU that decrypted inline. Both were faster on 64 B
@@ -334,6 +352,11 @@ interface, mirroring [RX Channels](#rx-channels):
 - Each peer stages up to 1,024 packets while no session key is available; the oldest are dropped first. While any are staged, every CPU stages that
   peer's new packets behind them, and one CPU at a time sends them once a key arrives, so each flow keeps its order.
 - A channel accepts up to 4,096 queued packets (GSO segments counted); beyond that, packets are dropped and counted in `tx_dropped`.
+- With outer UDP GSO on (`udp_gso`), a channel sends each run of consecutive encrypted packets with the same flow hash, DS field and socket owner,
+  none longer than the first and none a keepalive, as one UDP GSO packet of up to 64 KB: the messages are copied into per-CPU 32 KB pages, reused
+  once the NIC has released them, behind one IP/UDP header. The device then cuts it into the same UDP datagrams, with the same source port, as
+  sending them one by one. `udp_gso=1` (default) does so only if the last data packet to that peer went out through a device with hardware UDP
+  segmentation (`NETIF_F_GSO_UDP_L4`: most 10 GbE+ NICs, and veth, which passes GSO packets through); 2 always, 0 never.
 
 ## Queue Limits and Memory
 
@@ -351,6 +374,8 @@ Queue limits count packets, not bytes; skb memory is allocated only as packets a
 |-----------|---------|---------|
 | `src_ports` | 64 | Outer UDP source ports per peer; see [Per-Flow UDP Source Ports](#per-flow-udp-source-ports). |
 | `rx_spread` | Y | Process each outer flow on the CPU its hash maps to; N processes it on the CPU that received it (see [RX Channels](#rx-channels)). |
+| `udp_gso` | 1 | Outer UDP GSO on TX: 0 never, 1 towards devices with hardware UDP segmentation, 2 always (see [TX Channels](#tx-channels)). |
+| `udp_gro` | Y | Let GRO merge received outer packets (needs the NIC's GRO on), from the next packet received. See [Changes From Stock WireGuard](#changes-from-stock-wireguard). |
 
 Runtime-writable parameters are under `/sys/module/wireguard/parameters/`. Channel counts follow the CPU count and are not configurable.
 

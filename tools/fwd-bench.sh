@@ -3,7 +3,7 @@
 # Run as root: fwd-bench.sh <ko|intree|loaded> [plain] [wg] [perf]
 #   <ko> / intree: loaded for the run and unloaded after (refuses if wireguard is already loaded); loaded: use the loaded module as is.
 #   plain: same path routed without WireGuard; wg: through the tunnel; perf: perf record -a during each wg case.
-#   env: DUR=8 (seconds per case), BURST=1 (pktgen packets per BH section; >1 injects them as received on pfA's vGA, as a NIC poll does), ONLY=<regex on case labels>, PERFG=1 (call graphs + callers of CALLERS, default the lock slow paths), RX_SPREAD (rx_spread of the module),
+#   env: DUR=8 (seconds per case), BURST=1 (pktgen packets per BH section; >1 injects them as received on pfA's vGA, as a NIC poll does), ONLY=<regex on case labels>, PERFG=1 (call graphs + callers of CALLERS, default the lock slow paths), RX_SPREAD, UDP_GSO (rx_spread, udp_gso of the module),
 #     RPS=<hex cpumask for the outer links>, PROF_CPUS=<list, e.g. 0-3> (perf: also the split on those CPUs alone), OUTER_HASH=1 (0: the outer packets keep the inner flow's hash across veth; needs clang), WG=wg
 #   Remote: ssh host 'sudo bash -s loaded wg' < tools/fwd-bench.sh
 # Generator and both gateways share the host's CPUs: results are a per-host figure for encrypt + decrypt + two forwards, not one gateway's capacity.
@@ -28,7 +28,7 @@ else
 	[ "$KO" = intree ] || [ -f "$KO" ] || { echo "$KO: not found"; exit 1; }
 fi
 PG_LOADED=0; lsmod | grep -q '^pktgen' && PG_LOADED=1
-WG_LOADED=0; SPREAD_OLD=
+WG_LOADED=0; SPREAD_OLD=; GSO_OLD=
 cleanup() {
 	set +e
 	for n in pfG pfA; do ip netns exec $n sh -c 'echo stop > /proc/net/pktgen/pgctrl' 2>/dev/null; done
@@ -37,6 +37,7 @@ cleanup() {
 	rm -f $KD/pfA.key $KD/pfB.key $KD/pfB2.key; rm -rf $D
 	sleep 1; ((PG_LOADED)) || rmmod pktgen 2>/dev/null
 	[ -n "$SPREAD_OLD" ] && echo "$SPREAD_OLD" > /sys/module/wireguard/parameters/rx_spread
+	[ -n "$GSO_OLD" ] && echo "$GSO_OLD" > /sys/module/wireguard/parameters/udp_gso
 	# Devices of deleted netns are released asynchronously.
 	if ((WG_LOADED)); then
 		for i in $(seq 40); do rmmod wireguard 2>/dev/null && break; sleep 0.25; done
@@ -45,13 +46,17 @@ cleanup() {
 }
 trap cleanup EXIT; trap 'exit 1' INT TERM
 if [ "$KO" = intree ]; then
-	modprobe wireguard || exit 1; WG_LOADED=1
+	modprobe wireguard $(tr , " " <<<"${WG_PARAMS:-}") || exit 1; WG_LOADED=1
 elif [ "$KO" != loaded ]; then
-	modprobe -a udp_tunnel ip6_udp_tunnel libcurve25519 && insmod "$KO" || exit 1; WG_LOADED=1
+	modprobe -a udp_tunnel ip6_udp_tunnel libcurve25519 && insmod "$KO" $(tr , " " <<<"${WG_PARAMS:-}") || exit 1; WG_LOADED=1
 fi
 if [ -n "${RX_SPREAD:-}" ]; then
 	SPREAD_OLD=$(cat /sys/module/wireguard/parameters/rx_spread)
 	echo "$RX_SPREAD" > /sys/module/wireguard/parameters/rx_spread || exit 1
+fi
+if [ -n "${UDP_GSO:-}" ]; then
+	GSO_OLD=$(cat /sys/module/wireguard/parameters/udp_gso)
+	echo "$UDP_GSO" > /sys/module/wireguard/parameters/udp_gso || exit 1
 fi
 mkdir -p $D; modprobe pktgen
 G="ip netns exec pfG"; A="ip netns exec pfA"; B="ip netns exec pfB"; S="ip netns exec pfS"

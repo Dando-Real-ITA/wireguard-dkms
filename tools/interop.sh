@@ -48,8 +48,8 @@ ip netns add wgA; owned_ns+=(wgA)
 ip netns add wgB; owned_ns+=(wgB)
 
 loading=1
-if [ "$KO" = intree ]; then modprobe --first-time wireguard; else
-	modprobe -a udp_tunnel ip6_udp_tunnel libcurve25519; insmod "$KO"; fi
+if [ "$KO" = intree ]; then modprobe --first-time wireguard $(tr , " " <<<"${WG_PARAMS:-}"); else
+	modprobe -a udp_tunnel ip6_udp_tunnel libcurve25519; insmod "$KO" $(tr , " " <<<"${WG_PARAMS:-}"); fi
 loaded=1
 [ -n "${RX_SPREAD:-}" ] && echo "$RX_SPREAD" > /sys/module/wireguard/parameters/rx_spread
 echo "module: $(dmesg | grep "WireGuard .* loaded" | tail -1 | sed "s/.*WireGuard/WireGuard/")"

@@ -76,6 +76,7 @@ static void __exit wg_mod_exit(void)
 	wg_peer_uninit();
 	wg_allowedroutes_slab_uninit();
 	wg_allowedips_slab_uninit();
+	wg_packet_send_uninit();
 }
 
 module_init(wg_mod_init);

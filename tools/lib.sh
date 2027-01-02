@@ -5,7 +5,7 @@ TOOLS=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 if [ -n "${SSH_AUTH_SOCK:-}" ]; then export SSH_AUTH_SOCK; fi
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR"
 RM="$SSH $REMOTE"                            # run a command on the remote host
-LP="sudo -A $TOOLS/peer-local.sh"            # local test peer
+LP="sudo -A env WG_PARAMS=${WG_PARAMS:-} $TOOLS/peer-local.sh" # local test peer; WG_PARAMS: module parameters at load, comma-separated
 X="sudo -A ip netns exec wgtest"             # run inside the local test netns
 RWG="$REMOTE_LL%wgtest0"                     # remote tunnel address, as seen from the local netns
 SRV_PIDFILE="/tmp/wgtest-iperf3.$$.$RANDOM.pid"

@@ -49,6 +49,7 @@ void wg_packet_send_handshake_cookie(struct wg_device *wg,
 void wg_packet_send_keepalive(struct wg_peer *peer);
 void wg_packet_purge_staged_packets(struct wg_peer *peer);
 void wg_packet_send_staged_packets(struct wg_peer *peer);
+void wg_packet_send_uninit(void);
 int wg_tx_channel_enqueue(struct wg_device *wg, struct sk_buff *skb);
 int wg_tx_channels_init(struct wg_device *wg);
 void wg_tx_channels_free(struct wg_device *wg);

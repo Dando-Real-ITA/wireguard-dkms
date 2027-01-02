@@ -58,8 +58,8 @@ setup)
 	trap 'echo "setup failed; cleaning up"; teardown' ERR
 	for m in libcurve25519 ip6_udp_tunnel udp_tunnel; do
 		lsmod | grep -q "^$m " || echo "$m" >> "$RUN/deps"; done
-	if [ "$2" = intree ]; then modprobe wireguard; else
-		modprobe -a udp_tunnel ip6_udp_tunnel libcurve25519; insmod "$2"; fi
+	if [ "$2" = intree ]; then modprobe wireguard $(tr , " " <<<"${WG_PARAMS:-}"); else
+		modprobe -a udp_tunnel ip6_udp_tunnel libcurve25519; insmod "$2" $(tr , " " <<<"${WG_PARAMS:-}"); fi
 	touch "$RUN/loaded"
 	dmesg | grep 'WireGuard .* loaded' | tail -1
 	ip netns add "$NS"

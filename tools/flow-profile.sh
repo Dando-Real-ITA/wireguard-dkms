@@ -5,7 +5,7 @@
 # driver) is the per-packet cost that outer UDP GSO would amortize; "outer rx" is its receive-side counterpart (UDP GRO).
 # usage: flow-profile.sh <ko|intree> [case...]    (normal user, uses sudo -A)
 #   cases: tcp udp (this host sends), tcp-r udp-r (remote sends); default: tcp tcp-r udp udp-r
-# env: RX_SPREAD (rx_spread of the local module), T (20 s), P (1 stream), UDP_LEN (1300 B payload), UDP_RATE (iperf3 -b per stream; default keeps the total at UDP_WIRE_MBIT=9500 on the wire, 0 = unpaced), OUT (/tmp/flowprof), TOP (12 symbols per hot CPU)
+# env: RX_SPREAD, UDP_GSO (rx_spread, udp_gso of the local module), T (20 s), P (1 stream), UDP_LEN (1300 B payload), UDP_RATE (iperf3 -b per stream; default keeps the total at UDP_WIRE_MBIT=9500 on the wire, 0 = unpaced), OUT (/tmp/flowprof), TOP (12 symbols per hot CPU)
 . "$(dirname "$0")/lib.sh"
 KO=${1:?usage: flow-profile.sh <ko|intree> [case...]}; shift
 T=${T:-20}; [ "$T" -ge 14 ] || { echo "T must be >= 14 (the sample window ends 12 s into each run)" >&2; exit 1; }
@@ -17,6 +17,7 @@ trap tunnel_down EXIT
 tunnel_up "$KO" || exit 1
 trap 'set +e; $RM "$SRV_STOP; sudo -n rm -f /tmp/wgtest-perf.data /tmp/wgtest-mp"; tunnel_down' EXIT
 [ -n "${RX_SPREAD:-}" ] && echo "$RX_SPREAD" | sudo -A tee /sys/module/wireguard/parameters/rx_spread >/dev/null
+[ -n "${UDP_GSO:-}" ] && echo "$UDP_GSO" | sudo -A tee /sys/module/wireguard/parameters/udp_gso >/dev/null
 $RM "$SRV_START" || exit 1
 echo "local $(cat /sys/module/wireguard/version) remote $($RM cat /sys/module/wireguard/version); P=$P T=${T}s"
 for c in ${*:-tcp tcp-r udp udp-r}; do

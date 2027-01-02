@@ -97,7 +97,7 @@ err:
 static int send4(struct wg_device *wg, struct wg_endpoint_state *state,
 		 struct sk_buff *skb,
 		 struct endpoint *endpoint, u8 ds, struct sock *sock,
-		 struct dst_cache *cache)
+		 struct dst_cache *cache, bool *uso)
 {
 	struct flowi4 fl = {
 		.saddr = endpoint->src4.s_addr,
@@ -161,6 +161,7 @@ static int send4(struct wg_device *wg, struct wg_endpoint_state *state,
 	}
 
 	skb->ignore_df = 1;
+	*uso = rt->dst.dev->features & NETIF_F_GSO_UDP_L4;
 	udp_tunnel_xmit_skb(rt, sock, skb, fl.saddr, fl.daddr, ds,
 			    ip4_dst_hoplimit(&rt->dst), 0, fl.fl4_sport,
 			    fl.fl4_dport, false, false
@@ -179,7 +180,7 @@ out:
 static int send6(struct wg_device *wg, struct wg_endpoint_state *state,
 		 struct sk_buff *skb,
 		 struct endpoint *endpoint, u8 ds, struct sock *sock,
-		 struct dst_cache *cache, bool is_data)
+		 struct dst_cache *cache, bool is_data, bool *uso)
 {
 #if IS_ENABLED(CONFIG_IPV6)
 	struct flowi6 fl = {
@@ -234,6 +235,7 @@ static int send6(struct wg_device *wg, struct wg_endpoint_state *state,
 	}
 
 	skb->ignore_df = 1;
+	*uso = dst->dev->features & NETIF_F_GSO_UDP_L4;
 	udp_tunnel6_xmit_skb(dst, sock, skb, skb->dev, &fl.saddr, &fl.daddr, ds,
 			     ip6_dst_hoplimit(dst), flowlabel, fl.fl6_sport,
 			     fl.fl6_dport, false
@@ -264,6 +266,7 @@ int wg_socket_send_skb_to_peer(struct wg_peer *peer, struct sk_buff *skb, u8 ds,
 	unsigned int port_index;
 	struct sock *sock;
 	int ret = -EAFNOSUPPORT;
+	bool uso = false;
 
 	rcu_read_lock_bh();
 	pool = rcu_dereference_bh(wg->socket_pool);
@@ -291,13 +294,16 @@ int wg_socket_send_skb_to_peer(struct wg_peer *peer, struct sk_buff *skb, u8 ds,
 	cache = peer_endpoint_cache(peer, state, port_index);
 	if (endpoint.addr.sa_family == AF_INET) {
 		sock = pool->sock4[port_index];
-		ret = send4(wg, state, skb, &endpoint, ds, sock, cache);
+		ret = send4(wg, state, skb, &endpoint, ds, sock, cache, &uso);
 	} else if (endpoint.addr.sa_family == AF_INET6) {
 		sock = pool->sock6[port_index];
-		ret = send6(wg, state, skb, &endpoint, ds, sock, cache, is_data);
+		ret = send6(wg, state, skb, &endpoint, ds, sock, cache, is_data,
+			    &uso);
 	} else {
 		dev_kfree_skb(skb);
 	}
+	if (is_data && !ret && uso != READ_ONCE(peer->tx_uso))
+		WRITE_ONCE(peer->tx_uso, uso);
 out:
 	rcu_read_unlock_bh();
 
@@ -330,6 +336,7 @@ int wg_socket_send_buffer_as_reply_to_skb(struct wg_device *wg,
 	struct sk_buff *skb;
 	struct endpoint endpoint;
 	struct wg_socket_pool *pool;
+	bool uso;
 
 	if (unlikely(!in_skb))
 		return -EINVAL;
@@ -348,10 +355,10 @@ int wg_socket_send_buffer_as_reply_to_skb(struct wg_device *wg,
 	pool = rcu_dereference_bh(wg->socket_pool);
 	if (endpoint.addr.sa_family == AF_INET)
 		ret = send4(wg, NULL, skb, &endpoint, 0,
-			    pool ? pool->sock4[0] : NULL, NULL);
+			    pool ? pool->sock4[0] : NULL, NULL, &uso);
 	else if (endpoint.addr.sa_family == AF_INET6)
 		ret = send6(wg, NULL, skb, &endpoint, 0,
-			    pool ? pool->sock6[0] : NULL, NULL, false);
+			    pool ? pool->sock6[0] : NULL, NULL, false, &uso);
 	/* No other possibilities if the endpoint is valid, which it is,
 	 * as we checked above.
 	 */
@@ -602,6 +609,11 @@ void wg_socket_clear_peer_endpoint_src(struct wg_peer *peer)
 	}
 }
 
+static bool wg_udp_gro __read_mostly = true;
+module_param_named(udp_gro, wg_udp_gro, bool, 0644);
+MODULE_PARM_DESC(udp_gro,
+		 "Let GRO merge received packets of one outer flow, so IP and UDP receive run once per merged packet, from the next packet received (needs the NIC's GRO on)");
+
 static int wg_receive(struct sock *sk, struct sk_buff *skb)
 {
 	struct wg_device *wg;
@@ -611,6 +623,9 @@ static int wg_receive(struct sock *sk, struct sk_buff *skb)
 	wg = sk->sk_user_data;
 	if (unlikely(!wg))
 		goto err;
+	/* Follows udp_gro at run time; GRO reads the bit for the next packets. */
+	if (unlikely(udp_test_bit(GRO_ENABLED, sk) != READ_ONCE(wg_udp_gro)))
+		udp_assign_bit(GRO_ENABLED, sk, READ_ONCE(wg_udp_gro));
 	skb_mark_not_on_list(skb);
 	wg_packet_receive(wg, skb);
 	return 0;
@@ -637,6 +652,10 @@ static void set_sock_opts(struct socket *sock)
 	sock->sk->sk_allocation = GFP_ATOMIC;
 	sock->sk->sk_sndbuf = INT_MAX;
 	sk_set_memalloc(sock->sk);
+	/* The UDP layer splits merged packets again before encap_rcv: tunnel
+	 * sockets never get them whole (udp_unexpected_gso()).
+	 */
+	udp_assign_bit(GRO_ENABLED, sock->sk, READ_ONCE(wg_udp_gro));
 }
 
 static int create_socket_pair(struct wg_device *wg, struct net *net, u16 port,

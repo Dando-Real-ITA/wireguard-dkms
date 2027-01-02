@@ -8,7 +8,7 @@
 #         IT_BIN (tools/integrity/wg-integrity), IT_STREAMS (8), IT_DUR (150s for integrity/integrity6, crossing the 120 s rekey; 60s otherwise),
 #         IT_RING/IT_PREFILL (1G/100M; 32M/3.2M under netem, where TCP is slow and must still wrap the ring)
 #         DELAY (netem delay for reorder stages, 400ms), RTO_MIN (B's inner route rto_min in integrity-reorder, 1000ms; must exceed DELAY)
-# Env (or tools/site.conf): WG (stock wg tool), RX_SPREAD (rx_spread; 0 = decrypt on the receiving CPU).
+# Env (or tools/site.conf): WG (stock wg tool), RX_SPREAD (rx_spread; 0 = decrypt on the receiving CPU), UDP_GSO (udp_gso; 0 = one outer send per packet).
 set -euo pipefail
 [ $# -ge 2 ] || { echo "usage: $0 <ko|intree> <stage...>" >&2; exit 2; }
 KO=$1; shift
@@ -53,10 +53,11 @@ ip netns add wgA; owned_ns+=(wgA)
 ip netns add wgB; owned_ns+=(wgB)
 
 loading=1
-if [ "$KO" = intree ]; then modprobe --first-time wireguard; else
-	modprobe -a udp_tunnel ip6_udp_tunnel libcurve25519; insmod "$KO"; fi
+if [ "$KO" = intree ]; then modprobe --first-time wireguard $(tr , " " <<<"${WG_PARAMS:-}"); else
+	modprobe -a udp_tunnel ip6_udp_tunnel libcurve25519; insmod "$KO" $(tr , " " <<<"${WG_PARAMS:-}"); fi
 loaded=1
 [ -n "${RX_SPREAD:-}" ] && echo "$RX_SPREAD" > /sys/module/wireguard/parameters/rx_spread
+[ -n "${UDP_GSO:-}" ] && echo "$UDP_GSO" > /sys/module/wireguard/parameters/udp_gso
 [ -n "${DYNDBG:-}" ] && echo 'module wireguard +p' > /sys/kernel/debug/dynamic_debug/control
 echo "module: $(cat /sys/module/wireguard/version) src_ports=$(cat /sys/module/wireguard/parameters/src_ports)"
 
