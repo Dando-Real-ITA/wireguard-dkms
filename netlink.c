@@ -105,44 +105,35 @@ struct dump_ctx {
 
 #define DUMP_CTX(cb) ((struct dump_ctx *)(cb)->args)
 
-static u64 peer_tx_bytes(const struct wg_peer *peer)
+static u64 peer_stats_bytes(const struct wg_peer_stats __percpu *stats)
 {
-	u64 bytes = atomic64_read(&peer->control_tx_bytes);
+	u64 bytes = 0;
 	unsigned int i;
 
-	for (i = 0; i < peer->tx_shard_count; ++i) {
-		const struct wg_tx_shard *shard = &peer->tx_shards[i];
+	for_each_possible_cpu(i) {
+		const struct wg_peer_stats *cpu_stats = per_cpu_ptr(stats, i);
 		unsigned int start;
-		u64 shard_bytes;
+		u64 cpu_bytes;
 
 		do {
-			start = u64_stats_fetch_begin(&shard->tx_bytes_syncp);
-			shard_bytes = u64_stats_read(&shard->tx_bytes);
-		} while (u64_stats_fetch_retry(&shard->tx_bytes_syncp, start));
-		bytes += shard_bytes;
+			start = u64_stats_fetch_begin(&cpu_stats->syncp);
+			cpu_bytes = u64_stats_read(&cpu_stats->bytes);
+		} while (u64_stats_fetch_retry(&cpu_stats->syncp, start));
+		bytes += cpu_bytes;
 	}
 	return bytes;
 }
 
+static u64 peer_tx_bytes(const struct wg_peer *peer)
+{
+	return atomic64_read(&peer->control_tx_bytes) +
+	       peer_stats_bytes(peer->tx_stats);
+}
+
 static u64 peer_rx_bytes(const struct wg_peer *peer)
 {
-	u64 bytes = atomic64_read(&peer->control_rx_bytes);
-	unsigned int shard_count = smp_load_acquire(&peer->rx_shard_count);
-	unsigned int i;
-
-	for (i = 0; i < shard_count; ++i) {
-		const struct wg_rx_shard *shard = i ?
-			&peer->rx_shards_extra[i - 1] : &peer->rx_shard0;
-		unsigned int start;
-		u64 shard_bytes;
-
-		do {
-			start = u64_stats_fetch_begin(&shard->rx_bytes_syncp);
-			shard_bytes = u64_stats_read(&shard->rx_bytes);
-		} while (u64_stats_fetch_retry(&shard->rx_bytes_syncp, start));
-		bytes += shard_bytes;
-	}
-	return bytes;
+	return atomic64_read(&peer->control_rx_bytes) +
+	       peer_stats_bytes(peer->rx_stats);
 }
 
 static int

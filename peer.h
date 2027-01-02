@@ -21,37 +21,12 @@
 struct wg_device;
 struct wg_peer;
 
-enum {
-	WG_TX_MAX_SHARDS = 16,
-	WG_RX_MAX_SHARDS = 16
-};
-
-struct wg_rx_shard {
-	struct wg_peer *peer;
-	struct sk_buff_head queue;
-	struct napi_struct napi;
-	atomic_t queue_count;
-	struct u64_stats_sync rx_bytes_syncp;
-	u64_stats_t rx_bytes;
-};
-
-struct wg_tx_shard {
-	struct wg_peer *peer;
-	struct prev_queue queue;
-	/* Flow masks of the jobs enqueued since the worker last found the
-	 * queue empty: a hint for whether looking past the head can help.
-	 */
-	u32 flows_seen;
-	struct work_struct work;
-	/* Fixed send CPU, spread over shards and peers at creation. */
-	int cpu;
-	/* Encrypt CPU cursor for this shard's jobs; a lockless hint. */
-	int crypt_cpu;
-	unsigned int crypt_batch;
-	/* Orders splice, nonce reservation and queue insertion for this shard. */
-	spinlock_t send_lock;
-	struct u64_stats_sync tx_bytes_syncp;
-	u64_stats_t tx_bytes;
+/* Data bytes sent or received, per CPU: channels handle a peer's packets on
+ * several CPUs at once.
+ */
+struct wg_peer_stats {
+	struct u64_stats_sync syncp;
+	u64_stats_t bytes;
 };
 
 struct endpoint {
@@ -89,26 +64,15 @@ struct wg_timer_stamps {
 
 struct wg_peer {
 	struct wg_device *device;
-	struct wg_tx_shard *tx_shards;
-	unsigned int tx_shard_count;
-	atomic_t tx_queue_count;
-	struct wg_rx_shard rx_shard0;
-	struct wg_rx_shard *rx_shards_extra;
-	unsigned int rx_shard_count;
-	unsigned int rx_shard_target_count;
-	spinlock_t rx_queue_lock;
-	struct work_struct rx_shard_work;
-	u32 rx_first_hash;
-	bool rx_first_hash_valid;
-	bool rx_second_hash_seen;
-	bool rx_shards_pending;
-	bool rx_shards_prepared;
-	bool rx_shards_failed;
-	bool rx_active;
+	struct wg_peer_stats __percpu *rx_stats, *tx_stats;
 	spinlock_t rx_endpoint_lock;
 	u64 rx_endpoint_keypair_id;
 	u64 rx_endpoint_counter;
-	struct sk_buff_head staged_packet_queues[WG_TX_MAX_SHARDS];
+	/* Packets waiting for a key. While tx_staged, new packets queue behind
+	 * them; tx_flushing: a CPU is sending them. Both under the queue lock.
+	 */
+	struct sk_buff_head staged_packet_queue;
+	bool tx_staged, tx_flushing;
 	bool is_dead;
 	struct noise_keypairs keypairs;
 	struct wg_endpoint_state __rcu *endpoint_state;
@@ -169,7 +133,6 @@ void wg_peer_put(struct wg_peer *peer);
 void wg_peer_put_many(struct wg_peer *peer, unsigned int count);
 void wg_peer_remove(struct wg_peer *peer);
 void wg_peer_remove_all(struct wg_device *wg);
-void wg_peer_rx_batch_done(struct wg_peer *peer);
 
 int wg_peer_init(void);
 void wg_peer_uninit(void);

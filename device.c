@@ -119,7 +119,7 @@ static int wg_stop(struct net_device *dev)
 	struct sk_buff *skb;
 
 	wg_socket_reinit(wg, NULL);
-	while ((skb = ptr_ring_consume_bh(&wg->handshake_queue.rings[0])) != NULL) {
+	while ((skb = ptr_ring_consume_bh(&wg->handshake_queue.ring)) != NULL) {
 		atomic_dec(&wg->handshake_queue_len);
 		kfree_skb(skb);
 	}
@@ -141,15 +141,14 @@ static int wg_stop(struct net_device *dev)
 	return 0;
 }
 
+/* Looks the peer up here, on the producing CPU: the dst may only be valid in
+ * this RCU section, and the ICMP errors need it. The TX channel then segments,
+ * encrypts and sends (see send.c).
+ */
 static netdev_tx_t wg_xmit(struct sk_buff *skb, struct net_device *dev)
 {
 	struct wg_device *wg = netdev_priv(dev);
-	struct sk_buff_head packets;
-	struct sk_buff *staged_heads[WG_TX_MAX_SHARDS] = { };
-	struct sk_buff *staged_tails[WG_TX_MAX_SHARDS] = { };
 	struct wg_peer *peer;
-	struct sk_buff *next;
-	unsigned int i;
 	sa_family_t family;
 	struct endpoint endpoint;
 	u32 mtu;
@@ -161,7 +160,6 @@ static netdev_tx_t wg_xmit(struct sk_buff *skb, struct net_device *dev)
 		goto err;
 	}
 
-	/* One RCU-BH section instead of a peer reference per packet. */
 	rcu_read_lock_bh();
 	peer = wg_allowedips_lookup_dst(&wg->peer_allowedips, skb);
 	if (unlikely(!peer || READ_ONCE(peer->is_dead))) {
@@ -187,58 +185,32 @@ static netdev_tx_t wg_xmit(struct sk_buff *skb, struct net_device *dev)
 
 	mtu = skb_valid_dst(skb) ? dst_mtu(skb_dst(skb)) : dev->mtu;
 
-	/* Preserve the inner-flow hash across GSO segmentation and staging. */
+	skb = skb_share_check(skb, GFP_ATOMIC);
+	if (unlikely(!skb)) {
+		rcu_read_unlock_bh();
+		DEV_STATS_INC(dev, tx_dropped);
+		return NETDEV_TX_OK;
+	}
+
+	/* The inner flow hash picks the TX channel, and survives GSO
+	 * segmentation and encapsulation.
+	 */
 	skb_get_hash(skb);
 
-	__skb_queue_head_init(&packets);
-	if (!skb_is_gso(skb)) {
-		skb_mark_not_on_list(skb);
-	} else {
-		struct sk_buff *segs = skb_gso_segment(skb, 0);
+	/* We only need to keep the original dst around for icmp,
+	 * so at this point we're in a position to drop it.
+	 */
+	skb_dst_drop(skb);
 
-		if (IS_ERR(segs)) {
-			ret = PTR_ERR(segs);
-			goto err_peer;
-		}
-		dev_kfree_skb(skb);
-		skb = segs;
+	PACKET_CB(skb)->mtu = mtu;
+	PACKET_CB(skb)->tx_peer = wg_peer_get(peer);
+	if (unlikely(wg_tx_channel_enqueue(wg, skb))) {
+		wg_peer_put(peer);
+		rcu_read_unlock_bh();
+		DEV_STATS_INC(dev, tx_dropped);
+		kfree_skb(skb);
+		return NETDEV_TX_OK;
 	}
-
-	skb_list_walk_safe(skb, skb, next) {
-		skb_mark_not_on_list(skb);
-
-		skb = skb_share_check(skb, GFP_ATOMIC);
-		if (unlikely(!skb))
-			continue;
-
-		/* We only need to keep the original dst around for icmp,
-		 * so at this point we're in a position to drop it.
-		 */
-		skb_dst_drop(skb);
-
-		PACKET_CB(skb)->mtu = mtu;
-
-		__skb_queue_tail(&packets, skb);
-	}
-
-	while ((skb = __skb_dequeue(&packets)) != NULL) {
-		unsigned int shard_index = skb->len ?
-			skb_get_hash(skb) & (peer->tx_shard_count - 1) : 0;
-
-		skb_mark_not_on_list(skb);
-		skb->next = NULL;
-		if (staged_tails[shard_index])
-			staged_tails[shard_index]->next = skb;
-		else
-			staged_heads[shard_index] = skb;
-		staged_tails[shard_index] = skb;
-	}
-
-	for (i = 0; i < peer->tx_shard_count; ++i) {
-		if (staged_heads[i])
-			wg_packet_stage_packets(peer, i, staged_heads[i]);
-	}
-
 	rcu_read_unlock_bh();
 	return NETDEV_TX_OK;
 
@@ -276,10 +248,9 @@ static void wg_destruct(struct net_device *dev)
 	wg_peer_remove_all(wg);
 	destroy_workqueue(wg->handshake_receive_wq);
 	destroy_workqueue(wg->handshake_send_wq);
-	destroy_workqueue(wg->packet_crypt_wq);
 	wg_packet_queue_free(&wg->handshake_queue, true);
-	wg_packet_queue_free(&wg->decrypt_queue, false);
-	wg_packet_queue_free(&wg->encrypt_queue, false);
+	wg_tx_channels_free(wg);
+	wg_rx_channels_free(wg);
 	/* Peer and keypair releases are deferred by percpu_ref_kill() and can
 	 * chain several RCU callbacks, which one rcu_barrier() would not cover.
 	 */
@@ -381,32 +352,23 @@ static int wg_newlink(struct net_device *dev,
 	if (!wg->handshake_send_wq)
 		goto err_destroy_handshake_receive;
 
-	wg->packet_crypt_wq = alloc_workqueue("wg-crypt-%s",
-			WQ_CPU_INTENSIVE | WQ_MEM_RECLAIM | WQ_PERCPU, 0,
-			dev->name);
-	if (!wg->packet_crypt_wq)
+	ret = wg_packet_queue_init(&wg->handshake_queue, wg_packet_handshake_receive_worker,
+				   MAX_QUEUED_INCOMING_HANDSHAKES);
+	if (ret < 0)
 		goto err_destroy_handshake_send;
 
-	ret = wg_packet_queue_init(&wg->encrypt_queue, wg_packet_encrypt_worker,
-				   MAX_QUEUED_PACKETS_DEVICE, true);
-	if (ret < 0)
-		goto err_destroy_packet_crypt;
-
-	ret = wg_packet_queue_init(&wg->decrypt_queue, wg_packet_decrypt_worker,
-				   MAX_QUEUED_PACKETS_DEVICE, true);
-	if (ret < 0)
-		goto err_free_encrypt_queue;
-
-	ret = wg_packet_queue_init(&wg->handshake_queue, wg_packet_handshake_receive_worker,
-				   MAX_QUEUED_INCOMING_HANDSHAKES, false);
-	if (ret < 0)
-		goto err_free_decrypt_queue;
-
-	ret = wg_ratelimiter_init();
+	ret = wg_rx_channels_init(wg);
 	if (ret < 0)
 		goto err_free_handshake_queue;
 
-	netif_threaded_enable(dev);
+	ret = wg_tx_channels_init(wg);
+	if (ret < 0)
+		goto err_free_rx_channels;
+
+	ret = wg_ratelimiter_init();
+	if (ret < 0)
+		goto err_free_tx_channels;
+
 	ret = register_netdevice(dev);
 	if (ret < 0)
 		goto err_uninit_ratelimiter;
@@ -423,14 +385,12 @@ static int wg_newlink(struct net_device *dev,
 
 err_uninit_ratelimiter:
 	wg_ratelimiter_uninit();
+err_free_tx_channels:
+	wg_tx_channels_free(wg);
+err_free_rx_channels:
+	wg_rx_channels_free(wg);
 err_free_handshake_queue:
 	wg_packet_queue_free(&wg->handshake_queue, false);
-err_free_decrypt_queue:
-	wg_packet_queue_free(&wg->decrypt_queue, false);
-err_free_encrypt_queue:
-	wg_packet_queue_free(&wg->encrypt_queue, false);
-err_destroy_packet_crypt:
-	destroy_workqueue(wg->packet_crypt_wq);
 err_destroy_handshake_send:
 	destroy_workqueue(wg->handshake_send_wq);
 err_destroy_handshake_receive:

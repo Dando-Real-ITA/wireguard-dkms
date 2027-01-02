@@ -11,14 +11,24 @@
 #include "cookie.h"
 #include "socket.h"
 
-#include <linux/bitmap.h>
 #include <linux/hash.h>
+#include <linux/jhash.h>
+#include <linux/moduleparam.h>
 #include <linux/ip.h>
 #include <linux/ipv6.h>
 #include <linux/slab.h>
 #include <linux/udp.h>
 #include <linux/version.h>
+#include <net/gro.h>
 #include <net/ip_tunnels.h>
+#include <net/ipv6.h>
+
+#ifndef napi_gro_node
+#define napi_gro_node(napi) (&(napi)->gro)
+#endif
+#ifndef wg_free_netdev_dummy
+#define wg_free_netdev_dummy(dev) free_netdev(dev)
+#endif
 
 /* Must be called with bh disabled from the handshake worker or RX NAPI. */
 static void update_rx_control_stats(struct wg_peer *peer, size_t len)
@@ -27,13 +37,15 @@ static void update_rx_control_stats(struct wg_peer *peer, size_t len)
 	atomic64_add(len, &peer->control_rx_bytes);
 }
 
-static void update_rx_data_stats(struct wg_peer *peer,
-				 struct wg_rx_shard *shard, size_t len)
+/* Per CPU: RX channels deliver a peer's packets on several CPUs at once. */
+static void update_rx_data_stats(struct wg_peer *peer, size_t len)
 {
+	struct wg_peer_stats *stats = this_cpu_ptr(peer->rx_stats);
+
 	dev_sw_netstats_rx_add(peer->device->dev, len);
-	u64_stats_update_begin(&shard->rx_bytes_syncp);
-	u64_stats_add(&shard->rx_bytes, len);
-	u64_stats_update_end(&shard->rx_bytes_syncp);
+	u64_stats_update_begin(&stats->syncp);
+	u64_stats_add(&stats->bytes, len);
+	u64_stats_update_end(&stats->syncp);
 }
 
 #define SKB_TYPE_LE32(skb) (((struct message_header *)(skb)->data)->type)
@@ -230,7 +242,7 @@ void wg_packet_handshake_receive_worker(struct work_struct *work)
 	struct wg_device *wg = container_of(queue, struct wg_device, handshake_queue);
 	struct sk_buff *skb;
 
-	while ((skb = ptr_ring_consume_bh(&queue->rings[0])) != NULL) {
+	while ((skb = ptr_ring_consume_bh(&queue->ring)) != NULL) {
 		wg_receive_handshake_packet(wg, skb);
 		dev_kfree_skb(skb);
 		atomic_dec(&wg->handshake_queue_len);
@@ -282,6 +294,14 @@ static bool decrypt_packet(struct sk_buff *skb, struct noise_keypair *keypair,
 	PACKET_CB(skb)->nonce =
 		le64_to_cpu(((struct message_data *)skb->data)->counter);
 
+	/* The window only moves forward, so a packet already behind it would be
+	 * rejected after decryption. Dropping it first keeps a CPU that fell a
+	 * window behind (e.g. under overload) from spending all its time
+	 * decrypting packets it then rejects, and so never catching up.
+	 */
+	if (unlikely(COUNTER_WINDOW_SIZE + PACKET_CB(skb)->nonce + 1 <
+		     READ_ONCE(keypair->receiving_counter.counter)))
+		return false;
 	/* We ensure that the network header is part of the packet before we
 	 * call skb_cow_data, so that there's no chance that data is removed
 	 * from the skb, so that later we can extract the original endpoint.
@@ -382,7 +402,7 @@ static void wg_peer_rx_extra_port(struct wg_peer *peer)
 }
 
 static void wg_packet_consume_data_done(struct wg_peer *peer,
-					struct wg_rx_shard *shard,
+					struct napi_struct *napi,
 					struct sk_buff *skb,
 					struct endpoint *endpoint)
 {
@@ -415,7 +435,7 @@ static void wg_packet_consume_data_done(struct wg_peer *peer,
 
 	/* A packet with length 0 is a keepalive packet */
 	if (unlikely(!skb->len)) {
-		update_rx_data_stats(peer, shard, message_data_len(0));
+		update_rx_data_stats(peer, message_data_len(0));
 		wg_socket_get_peer_endpoint(peer, &peer_endpoint);
 		net_dbg_ratelimited("%s: Receiving keepalive packet from peer %llu (%pISpfsc)\n",
 				    dev->name, peer->internal_id,
@@ -469,8 +489,8 @@ static void wg_packet_consume_data_done(struct wg_peer *peer,
 	if (unlikely(!wg_allowedroutes_check(peer, skb)))
 		goto dishonest_packet_peer;
 
-	napi_gro_receive(&shard->napi, skb);
-	update_rx_data_stats(peer, shard, message_data_len(len_before_trim));
+	update_rx_data_stats(peer, message_data_len(len_before_trim));
+	napi_gro_receive(napi, skb);
 	return;
 
 dishonest_packet_peer:
@@ -499,341 +519,13 @@ packet_processed:
 	dev_kfree_skb(skb);
 }
 
+/* At most 64: the poll keeps one validity bit per packet in a u64. */
 #define WG_RX_REPLAY_BATCH_MAX 64
-/* How many packets past the batch limit dequeue may look at, to bypass flows
- * blocked by an undecrypted head; bounds the walk so it stays O(1) per call.
- */
-#define WG_RX_SCAN_LOOKAHEAD 64
-#define WG_RX_BLOCKED_BITS 1024
-
-/* The stock replay bitmap is exact in any validation order, so shards can
- * validate concurrently. A packet left more than a window behind by other
- * shards is rejected as too old, as it would be if it had arrived that late.
- */
-static void wg_packet_rx_counter_validate_batch(struct sk_buff **batch,
-						bool *valid, unsigned int count)
-{
-	struct noise_replay_counter *counter =
-		&PACKET_CB(batch[0])->keypair->receiving_counter;
-	unsigned int i;
-
-	spin_lock(&counter->lock);
-	for (i = 0; i < count; ++i)
-		valid[i] = __counter_validate(counter,
-					      PACKET_CB(batch[i])->nonce);
-	spin_unlock(&counter->lock);
-}
-
-static unsigned int wg_packet_rx_dequeue_ready(struct wg_peer *peer,
-					       struct wg_rx_shard *shard,
-					       struct sk_buff **batch,
-					       bool *counter_valid,
-					       unsigned int limit)
-{
-	/* Flows with an undecrypted packet ahead. A hash collision only defers a
-	 * ready packet to the next poll, which keeps per-flow order.
-	 */
-	DECLARE_BITMAP(blocked, WG_RX_BLOCKED_BITS);
-	unsigned int batch_count = 0, scanned = 0, bit, i;
-	struct sk_buff *skb;
-	struct noise_keypair *keypair = NULL;
-	enum packet_state state;
-	bool single_shard;
-
-	if (!limit)
-		return 0;
-
-retry:
-	single_shard = smp_load_acquire(&peer->rx_shard_count) == 1;
-	if (single_shard) {
-		spin_lock_bh(&peer->rx_queue_lock);
-		if (peer->rx_shard_count != 1) {
-			spin_unlock_bh(&peer->rx_queue_lock);
-			goto retry;
-		}
-	}
-
-	bitmap_zero(blocked, WG_RX_BLOCKED_BITS);
-	spin_lock(&shard->queue.lock);
-	skb_queue_walk(&shard->queue, skb) {
-		if (++scanned > limit + WG_RX_SCAN_LOOKAHEAD)
-			break;
-		state = atomic_read_acquire(&PACKET_CB(skb)->state);
-		if (state == PACKET_STATE_DEAD) {
-			if (!batch_count)
-				batch[batch_count++] = skb;
-			break;
-		}
-		bit = hash_32(PACKET_CB(skb)->rx_flow_hash,
-			      ilog2(WG_RX_BLOCKED_BITS));
-		if (state == PACKET_STATE_UNCRYPTED) {
-			__set_bit(bit, blocked);
-			continue;
-		}
-		if (test_bit(bit, blocked))
-			continue;
-		if (!batch_count)
-			keypair = PACKET_CB(skb)->keypair;
-		else if (PACKET_CB(skb)->keypair != keypair)
-			break;
-		batch[batch_count++] = skb;
-		if (batch_count >= limit)
-			break;
-	}
-	spin_unlock(&shard->queue.lock);
-
-	if (!batch_count) {
-		if (single_shard)
-			spin_unlock_bh(&peer->rx_queue_lock);
-		return 0;
-	}
-
-	state = atomic_read_acquire(&PACKET_CB(batch[0])->state);
-	if (state == PACKET_STATE_CRYPTED) {
-		wg_packet_rx_counter_validate_batch(batch, counter_valid,
-						    batch_count);
-		for (i = 0; i < batch_count; ++i) {
-			if (!counter_valid[i])
-				DEV_STATS_INC(peer->device->dev, rx_dropped);
-		}
-	} else {
-		counter_valid[0] = false;
-	}
-
-	spin_lock(&shard->queue.lock);
-	for (i = 0; i < batch_count; ++i)
-		__skb_unlink(batch[i], &shard->queue);
-	atomic_sub(batch_count, &shard->queue_count);
-	spin_unlock(&shard->queue.lock);
-	if (single_shard) {
-		peer->rx_active = true;
-		spin_unlock_bh(&peer->rx_queue_lock);
-	}
-	return batch_count;
-}
-
-#ifdef DEBUG
-bool __init wg_packet_rx_selftest(void)
-{
-	struct wg_peer *peer;
-	struct noise_keypair *keypair;
-	struct sk_buff *head, *same_flow, *other_flow;
-	struct sk_buff *head_expected, *same_flow_expected, *other_flow_expected;
-	struct sk_buff *batch[3];
-	bool counter_valid[ARRAY_SIZE(batch)];
-	atomic_t queue_counts[2];
-	unsigned int batch_count = 0, i;
-	bool success = false;
-
-	atomic_set(&queue_counts[0], MAX_QUEUED_PACKETS_RX_PER_SHARD - 1);
-	atomic_set(&queue_counts[1], 0);
-	if (!wg_rx_queue_reserve(&queue_counts[0]) ||
-	    wg_rx_queue_reserve(&queue_counts[0]) ||
-	    atomic_read(&queue_counts[0]) != MAX_QUEUED_PACKETS_RX_PER_SHARD ||
-	    !wg_rx_queue_reserve(&queue_counts[1]) ||
-	    atomic_read(&queue_counts[1]) != 1)
-		goto err_queue_cap;
-	atomic_dec(&queue_counts[0]);
-	if (!wg_rx_queue_reserve(&queue_counts[0]))
-		goto err_queue_cap;
-
-	peer = kzalloc(sizeof(*peer), GFP_KERNEL);
-	if (peer) {
-		spin_lock_init(&peer->rx_queue_lock);
-		skb_queue_head_init(&peer->rx_shard0.queue);
-		atomic_set(&peer->rx_shard0.queue_count, 0);
-	}
-	keypair = kvzalloc(sizeof(*keypair), GFP_KERNEL);
-	head = alloc_skb(0, GFP_KERNEL);
-	same_flow = alloc_skb(0, GFP_KERNEL);
-	other_flow = alloc_skb(0, GFP_KERNEL);
-	if (!peer || !keypair || !head || !same_flow || !other_flow)
-		goto out;
-
-	peer->rx_shard_count = 1;
-	peer->rx_shard0.peer = peer;
-	spin_lock_init(&keypair->receiving_counter.lock);
-
-	/* A candidate far ahead of a still-queued older packet is accepted, and
-	 * the older one stays valid while inside the window.
-	 */
-	PACKET_CB(head)->keypair = keypair;
-	PACKET_CB(same_flow)->keypair = keypair;
-	PACKET_CB(other_flow)->keypair = keypair;
-	PACKET_CB(head)->nonce = COUNTER_WINDOW_SIZE + 1;
-	PACKET_CB(same_flow)->nonce = 0;
-	PACKET_CB(other_flow)->nonce = 1;
-	atomic_set(&PACKET_CB(other_flow)->state, PACKET_STATE_CRYPTED);
-	skb_queue_tail(&peer->rx_shard0.queue, other_flow);
-	batch[0] = head;
-	batch[1] = same_flow;
-	wg_packet_rx_counter_validate_batch(batch, counter_valid, 2);
-	skb_unlink(other_flow, &peer->rx_shard0.queue);
-	if (!counter_valid[0] || counter_valid[1])
-		goto err_window;
-	batch[0] = other_flow;
-	wg_packet_rx_counter_validate_batch(batch, counter_valid, 1);
-	if (!counter_valid[0])
-		goto err_window;
-
-	memset(keypair->receiving_counter.backtrack, 0,
-	       sizeof(keypair->receiving_counter.backtrack));
-	keypair->receiving_counter.counter = 0;
-
-#define RX_TEST_PACKET(_skb, _nonce, _hash, _state) do { \
-	PACKET_CB(_skb)->keypair = keypair; \
-	PACKET_CB(_skb)->nonce = (_nonce); \
-	PACKET_CB(_skb)->rx_flow_hash = (_hash); \
-	atomic_set(&PACKET_CB(_skb)->state, (_state)); \
-	skb_queue_tail(&peer->rx_shard0.queue, (_skb)); \
-} while (0)
-	RX_TEST_PACKET(head, 0, 0x11, PACKET_STATE_UNCRYPTED);
-	RX_TEST_PACKET(same_flow, 1, 0x11, PACKET_STATE_CRYPTED);
-	RX_TEST_PACKET(other_flow, 2, 0x22, PACKET_STATE_CRYPTED);
-#undef RX_TEST_PACKET
-	atomic_set(&peer->rx_shard0.queue_count, 3);
-	head_expected = head;
-	same_flow_expected = same_flow;
-	other_flow_expected = other_flow;
-	head = same_flow = other_flow = NULL;
-
-	batch_count = wg_packet_rx_dequeue_ready(
-		peer, &peer->rx_shard0, batch, counter_valid,
-		ARRAY_SIZE(batch));
-	if (batch_count != 1 || batch[0] != other_flow_expected ||
-	    !counter_valid[0] ||
-	    atomic_read(&peer->rx_shard0.queue_count) != 2)
-		goto out;
-	wg_peer_rx_batch_done(peer);
-	dev_kfree_skb(batch[0]);
-	batch_count = 0;
-	if (wg_packet_rx_dequeue_ready(peer, &peer->rx_shard0, batch,
-				       counter_valid, ARRAY_SIZE(batch)))
-		goto out;
-
-	atomic_set_release(&PACKET_CB(head_expected)->state, PACKET_STATE_CRYPTED);
-	batch_count = wg_packet_rx_dequeue_ready(
-		peer, &peer->rx_shard0, batch, counter_valid,
-		ARRAY_SIZE(batch));
-	if (batch_count != 2 || batch[0] != head_expected ||
-	    batch[1] != same_flow_expected || !counter_valid[0] ||
-	    !counter_valid[1] ||
-	    atomic_read(&peer->rx_shard0.queue_count))
-		goto out;
-	for (i = 0; i < batch_count; ++i)
-		dev_kfree_skb(batch[i]);
-	batch_count = 0;
-	peer->rx_shards_prepared = true;
-	peer->rx_shard_target_count = 2;
-	wg_peer_rx_batch_done(peer);
-	if (peer->rx_shard_count != 2)
-		goto out;
-	success = true;
-	goto out;
-
-err_queue_cap:
-	pr_err("RX shard self-test per-shard queue cap: FAIL\n");
-	return false;
-err_window:
-	pr_err("RX shard self-test replay window: FAIL\n");
-	goto out;
-out:
-	for (i = 0; i < batch_count; ++i)
-		dev_kfree_skb(batch[i]);
-	if (peer)
-		skb_queue_purge(&peer->rx_shard0.queue);
-	if (head)
-		dev_kfree_skb(head);
-	if (same_flow)
-		dev_kfree_skb(same_flow);
-	if (other_flow)
-		dev_kfree_skb(other_flow);
-	kfree(peer);
-	kvfree(keypair);
-	if (!success)
-		pr_err("RX shard self-test ordering: FAIL\n");
-	else
-		pr_info("RX shard self-tests: pass\n");
-	return success;
-}
-#endif
-
-int wg_packet_rx_poll(struct napi_struct *napi, int budget)
-{
-	struct wg_rx_shard *shard = container_of(napi, struct wg_rx_shard, napi);
-	struct wg_peer *peer = shard->peer;
-	struct noise_keypair *keypair;
-	struct endpoint endpoint;
-	struct sk_buff *batch[WG_RX_REPLAY_BATCH_MAX];
-	unsigned int batch_count, i;
-	int work_done = 0;
-	bool counter_valid[WG_RX_REPLAY_BATCH_MAX], free;
-
-	if (unlikely(budget <= 0))
-		return 0;
-
-	while (work_done < budget) {
-		batch_count = wg_packet_rx_dequeue_ready(
-			peer, shard, batch, counter_valid,
-			min_t(unsigned int, ARRAY_SIZE(batch), budget - work_done));
-		if (!batch_count)
-			break;
-
-		for (i = 0; i < batch_count; ++i) {
-			struct sk_buff *skb = batch[i];
-			enum packet_state state =
-				atomic_read_acquire(&PACKET_CB(skb)->state);
-
-			keypair = PACKET_CB(skb)->keypair;
-			free = true;
-
-			if (unlikely(state != PACKET_STATE_CRYPTED ||
-				     !counter_valid[i])) {
-				if (state == PACKET_STATE_CRYPTED &&
-				    !counter_valid[i])
-					net_dbg_ratelimited("%s: Packet has invalid nonce %llu (max %llu)\n",
-							    peer->device->dev->name,
-							    PACKET_CB(skb)->nonce,
-							    READ_ONCE(keypair->receiving_counter.counter));
-				goto next;
-			}
-
-			if (unlikely(wg_socket_endpoint_from_skb(&endpoint, skb))) {
-				DEV_STATS_INC(peer->device->dev, rx_dropped);
-				goto next;
-			}
-			if (unlikely(udp_hdr(skb)->dest !=
-				     htons(READ_ONCE(peer->device->incoming_port))))
-				wg_peer_rx_extra_port(peer);
-
-			wg_reset_packet(skb, false);
-			wg_packet_consume_data_done(peer, shard, skb, &endpoint);
-			free = false;
-
-next:
-			if (unlikely(free))
-				dev_kfree_skb(skb);
-		}
-		/* Each packet holds a keypair and a peer reference, and a batch
-		 * shares one keypair (see wg_packet_rx_dequeue_ready()).
-		 */
-		wg_noise_keypair_put_many(keypair, batch_count);
-		wg_peer_put_many(peer, batch_count);
-		work_done += batch_count;
-		if (unlikely(READ_ONCE(peer->rx_shard_count) == 1))
-			wg_peer_rx_batch_done(peer);
-	}
-
-	if (work_done < budget)
-		napi_complete_done(napi, work_done);
-
-	return work_done;
-}
 
 /* Kept out of line: decrypt_packet()'s scatterlist would otherwise land in
  * the frame of wg_packet_consume_data(), on the NIC softirq's stack.
  */
-static noinline void wg_packet_decrypt_one(struct sk_buff *skb)
+static noinline enum packet_state wg_packet_decrypt_one(struct sk_buff *skb)
 {
 	bool auth_failure;
 	bool decrypted = decrypt_packet(skb, PACKET_CB(skb)->keypair, &auth_failure);
@@ -846,31 +538,97 @@ static noinline void wg_packet_decrypt_one(struct sk_buff *skb)
 		else
 			DEV_STATS_INC(dev, rx_dropped);
 	}
-	wg_queue_enqueue_per_peer_rx(skb, likely(decrypted) ? PACKET_STATE_CRYPTED :
-							      PACKET_STATE_DEAD);
+	return likely(decrypted) ? PACKET_STATE_CRYPTED : PACKET_STATE_DEAD;
 }
 
-void wg_packet_decrypt_worker(struct work_struct *work)
+/* RX channels.
+ *
+ * The CPU that receives an outer packet, picked by the NIC's RSS or by RPS,
+ * checks its WireGuard header, queues handshakes to their workers and drops
+ * junk, all stateless, then maps a data packet's outer flow hash to a CPU, as
+ * RSS would with one queue per CPU. That CPU's channel runs the rest of the
+ * receive path in its NAPI, in softirq: keypair lookup, decryption, replay
+ * check and delivery; no ring, no worker wakeup, no per-peer reorder queue.
+ * NICs often have fewer RSS queues than CPUs, or hash UDP by addresses only:
+ * the receiving CPUs only run the IP and UDP layers, check, hash and hand
+ * packets over, and all CPUs do the rest. The hash is this module's own, of
+ * the outer addresses and ports, not skb->hash: that one is reused as is when
+ * flagged L4 or software, so it can be a driver's address-only hash
+ * misreported as L4, or one inherited from the sender over veth or loopback,
+ * where WireGuard keeps the inner packet's hash on the outer one. An outer
+ * flow is received on one CPU and mapped to one channel, so it stays in
+ * order; only an
+ * RSS or RPS change, or a CPU going on or offline, remaps flows. Moving flows
+ * by load instead, even only while a CPU was saturated, cost throughput and
+ * drops: a flow can only move with no packet of it left undelivered, which a
+ * saturated flow never is.
+ *
+ * A packet mapped to the receiving CPU is queued to its channel as is. The
+ * others are staged as received, without atomics or references,
+ * and handed over at 64, or when the receiving CPU's own NAPI runs, at the end
+ * of its softirq round: one list splice, one count and at most one wakeup per target channel. Waking
+ * takes the target NAPI's scheduled state first, so an IPI is sent only to an
+ * idle channel, as with TX. A poll takes a batch of either, and runs each
+ * step over the whole batch before the next: lookups, decryption, replay
+ * checks, delivery; each step's code stays in cache. rx_spread=0 keeps every
+ * packet on its receiving CPU, for NICs whose RSS already spreads flows over
+ * all CPUs.
+ *
+ * A peer that sends from one port (stock WireGuard) is one outer flow, so one
+ * CPU decrypts it; this module's peers send from src_ports ports.
+ * The replay window stays per keypair; channels validate in batches under its
+ * lock at delivery. The stock replay bitmap is exact in any validation order,
+ * so channels can validate concurrently; a packet left more than a window
+ * behind by other CPUs is rejected as too old, as if it had arrived that late.
+ * That bounds the queues: a peer's packets can wait in every channel at once,
+ * so the channels' queues together must stay well within the window.
+ */
+enum {
+	/* Packets waiting in a channel, received here or on other CPUs, each:
+	 * 4096 is several ms of one CPU's decryption, and 32 CPUs' worth is
+	 * the replay window. More CPUs add capacity, not depth.
+	 */
+	WG_RX_CHANNEL_QUEUE_MAX = 4096,
+	/* Packets a receiving CPU stages before handing them over. */
+	WG_RX_CHANNEL_STAGE_MAX = 64
+};
+static_assert(WG_RX_CHANNEL_QUEUE_MAX * 32 <= COUNTER_WINDOW_SIZE + 64);
+
+static bool wg_rx_spread = true;
+module_param_named(rx_spread, wg_rx_spread, bool, 0644);
+MODULE_PARM_DESC(rx_spread,
+		 "Process each outer flow on the CPU its hash maps to, as RSS over all CPUs would (0: on the CPU that received it)");
+
+/* The outer flow's hash, from the IP and UDP headers the UDP layer pulled. */
+static u32 wg_rx_outer_hash(struct sk_buff *skb)
 {
-	struct multicore_worker *worker = container_of(work, struct multicore_worker, work);
-	struct ptr_ring *ring = wg_crypt_queue_worker_ring(work);
-	struct sk_buff **batch = worker->batch;
-	unsigned int count, i;
+	static u32 seed __read_mostly;
+	const struct udphdr *udp = udp_hdr(skb);
+	u32 ports = (u32)ntohs(udp->source) << 16 | ntohs(udp->dest);
 
-	while ((count = wg_packet_consume_batch_bh(ring, batch, false)) != 0) {
-		for (i = 0; i < count; ++i) {
-			wg_packet_decrypt_one(batch[i]);
-			if (need_resched())
-				cond_resched();
-		}
-	}
+	net_get_random_once(&seed, sizeof(seed));
+	if (skb->protocol == htons(ETH_P_IP))
+		return jhash_3words(ip_hdr(skb)->saddr, ip_hdr(skb)->daddr, ports, seed);
+	return jhash_3words(ipv6_addr_hash(&ipv6_hdr(skb)->saddr),
+			    ipv6_addr_hash(&ipv6_hdr(skb)->daddr), ports, seed);
 }
 
-static void wg_packet_consume_data(struct wg_device *wg, struct sk_buff *skb)
+/* The CPU whose channel processes skb, as received, or -1 for this one. */
+static int wg_rx_channel_cpu(struct sk_buff *skb)
+{
+	if (!READ_ONCE(wg_rx_spread) ||
+	    (skb->protocol != htons(ETH_P_IP) && skb->protocol != htons(ETH_P_IPV6)))
+		return -1;
+	return wg_channel_cpu(wg_rx_outer_hash(skb));
+}
+
+/* Takes references to the keypair and peer of a data packet. Returns false
+ * once skb is freed.
+ */
+static bool wg_packet_consume_data(struct wg_device *wg, struct sk_buff *skb)
 {
 	__le32 idx = ((struct message_data *)skb->data)->key_idx;
 	struct wg_peer *peer = NULL;
-	int ret;
 
 	rcu_read_lock_bh();
 	PACKET_CB(skb)->keypair =
@@ -882,74 +640,306 @@ static void wg_packet_consume_data(struct wg_device *wg, struct sk_buff *skb)
 
 	if (unlikely(READ_ONCE(peer->is_dead)))
 		goto err;
+	rcu_read_unlock_bh();
+	return true;
 
-	ret = wg_queue_enqueue_per_device_and_rx_peer(&wg->decrypt_queue, peer, skb,
-						      wg->packet_crypt_wq);
-	if (ret == WG_RX_DECRYPT_INLINE) {
-		wg_packet_decrypt_one(skb);
-		rcu_read_unlock_bh();
-		return;
-	}
-	if (unlikely(ret == -EPIPE)) {
-		DEV_STATS_INC(wg->dev, rx_dropped);
-		wg_queue_enqueue_per_peer_rx(skb, PACKET_STATE_DEAD);
-	}
-	if (likely(!ret || ret == -EPIPE)) {
-		rcu_read_unlock_bh();
-		return;
-	}
-	if (ret == -ENOSPC)
-		DEV_STATS_INC(wg->dev, rx_dropped);
 err:
 	wg_noise_keypair_put(PACKET_CB(skb)->keypair, false);
 err_keypair:
 	rcu_read_unlock_bh();
 	wg_peer_put(peer);
 	dev_kfree_skb(skb);
+	return false;
 }
 
-void wg_packet_receive(struct wg_device *wg, struct sk_buff *skb)
+/* Queues a handshake packet to the handshake workers, or drops it. */
+static void wg_packet_receive_handshake(struct wg_device *wg, struct sk_buff *skb)
 {
-	if (unlikely(prepare_skb_header(skb, wg) < 0))
-		goto err;
-	switch (SKB_TYPE_LE32(skb)) {
-	case cpu_to_le32(MESSAGE_HANDSHAKE_INITIATION):
-	case cpu_to_le32(MESSAGE_HANDSHAKE_RESPONSE):
-	case cpu_to_le32(MESSAGE_HANDSHAKE_COOKIE): {
-		int cpu, ret = -EBUSY;
+	int cpu, ret = -EBUSY;
 
-		if (unlikely(!rng_is_initialized()))
-			goto drop;
-		if (atomic_read(&wg->handshake_queue_len) > MAX_QUEUED_INCOMING_HANDSHAKES / 2) {
-			if (spin_trylock_bh(&wg->handshake_queue.rings[0].producer_lock)) {
-				ret = __ptr_ring_produce(&wg->handshake_queue.rings[0], skb);
-				spin_unlock_bh(&wg->handshake_queue.rings[0].producer_lock);
-			}
-		} else
-			ret = ptr_ring_produce_bh(&wg->handshake_queue.rings[0], skb);
-		if (ret) {
-	drop:
-			net_dbg_skb_ratelimited("%s: Dropping handshake packet from %pISpfsc\n",
-						wg->dev->name, skb);
-			goto err;
+	if (unlikely(!rng_is_initialized()))
+		goto drop;
+	if (atomic_read(&wg->handshake_queue_len) > MAX_QUEUED_INCOMING_HANDSHAKES / 2) {
+		if (spin_trylock_bh(&wg->handshake_queue.ring.producer_lock)) {
+			ret = __ptr_ring_produce(&wg->handshake_queue.ring, skb);
+			spin_unlock_bh(&wg->handshake_queue.ring.producer_lock);
 		}
-		atomic_inc(&wg->handshake_queue_len);
-		cpu = wg_cpumask_next_online(&wg->handshake_queue.last_cpu);
-		/* Queues up a call to packet_process_queued_handshake_packets(skb): */
-		queue_work_on(cpu, wg->handshake_receive_wq,
-			      &per_cpu_ptr(wg->handshake_queue.worker, cpu)->work);
-		break;
-	}
-	case cpu_to_le32(MESSAGE_DATA):
-		PACKET_CB(skb)->ds = ip_tunnel_get_dsfield(ip_hdr(skb), skb);
-		wg_packet_consume_data(wg, skb);
-		break;
-	default:
-		WARN(1, "Non-exhaustive parsing of packet header lead to unknown packet type!\n");
+	} else
+		ret = ptr_ring_produce_bh(&wg->handshake_queue.ring, skb);
+	if (ret) {
+	drop:
+		net_dbg_skb_ratelimited("%s: Dropping handshake packet from %pISpfsc\n",
+					wg->dev->name, skb);
 		goto err;
 	}
+	atomic_inc(&wg->handshake_queue_len);
+	cpu = wg_cpumask_next_online(&wg->handshake_queue.last_cpu);
+	/* Queues up a call to packet_process_queued_handshake_packets(skb): */
+	queue_work_on(cpu, wg->handshake_receive_wq,
+		      &per_cpu_ptr(wg->handshake_queue.worker, cpu)->work);
 	return;
 
 err:
 	dev_kfree_skb(skb);
+}
+
+/* Accounts count more packets to ch's remote list, or returns false at its
+ * cap.
+ */
+static bool wg_rx_channel_reserve(struct wg_rx_channel *ch, unsigned int count)
+{
+	int queued = atomic_add_return(count, &ch->remote_queued);
+
+	if (likely(queued <= WG_RX_CHANNEL_QUEUE_MAX || queued == count))
+		return true;
+	atomic_sub(count, &ch->remote_queued);
+	return false;
+}
+
+/* Hands the packets staged on the CPU of self, as received, to their
+ * channels, in order.
+ */
+static void wg_rx_channel_flush(struct wg_rx_channel *self)
+{
+	struct sk_buff *rest = self->staged, *skb, *next, **link;
+	unsigned int count, dropped = 0;
+
+	self->staged = NULL;
+	self->staged_tail = &self->staged;
+	self->staged_count = 0;
+
+	/* One channel at a time: the first packet's, taking its packets
+	 * newest first, the order of an llist.
+	 */
+	while (rest) {
+		u16 cpu = PACKET_CB(rest)->rx_cpu;
+		struct wg_rx_channel *ch = per_cpu_ptr(self->wg->rx_channels, cpu);
+		struct llist_node *first = NULL, *last = NULL;
+
+		count = 0;
+		for (link = &rest, skb = rest; skb; skb = next) {
+			next = skb->next;
+			if (PACKET_CB(skb)->rx_cpu != cpu) {
+				link = &skb->next;
+				continue;
+			}
+			*link = next;
+			++count;
+			skb->ll_node.next = first;
+			first = &skb->ll_node;
+			if (!last)
+				last = first;
+		}
+		if (unlikely(!wg_rx_channel_reserve(ch, count))) {
+			llist_for_each_entry_safe(skb, next, first, ll_node) {
+				kfree_skb(skb);
+				++dropped;
+			}
+			continue;
+		}
+		if (llist_add_batch(first, last, &ch->remote))
+			wg_channel_wake(&ch->napi, &ch->csd, ch->cpu, ch == self);
+	}
+	if (unlikely(dropped))
+		DEV_STATS_ADD(self->wg->dev, rx_dropped, dropped);
+}
+
+/* From the UDP socket's encap_rcv, in the receive softirq. */
+void wg_packet_receive(struct wg_device *wg, struct sk_buff *skb)
+{
+	struct wg_rx_channel *self = this_cpu_ptr(wg->rx_channels);
+	int cpu;
+
+	if (unlikely(prepare_skb_header(skb, wg) < 0)) {
+		dev_kfree_skb(skb);
+		return;
+	}
+	if (unlikely(SKB_TYPE_LE32(skb) != cpu_to_le32(MESSAGE_DATA))) {
+		wg_packet_receive_handshake(wg, skb);
+		return;
+	}
+	PACKET_CB(skb)->ds = ip_tunnel_get_dsfield(ip_hdr(skb), skb);
+	cpu = wg_rx_channel_cpu(skb);
+	if (cpu >= 0 && cpu != self->cpu) {
+		PACKET_CB(skb)->rx_cpu = cpu;
+		skb->next = NULL;
+		*self->staged_tail = skb;
+		self->staged_tail = &skb->next;
+		if (!self->staged_count++)
+			napi_schedule(&self->napi);
+		else if (self->staged_count >= WG_RX_CHANNEL_STAGE_MAX)
+			wg_rx_channel_flush(self);
+		return;
+	}
+	if (unlikely(skb_queue_len(&self->queue) >= WG_RX_CHANNEL_QUEUE_MAX)) {
+		DEV_STATS_INC(wg->dev, rx_dropped);
+		kfree_skb(skb);
+		return;
+	}
+	__skb_queue_tail(&self->queue, skb);
+	napi_schedule(&self->napi);
+}
+
+/* Takes packets received on other CPUs into batch, up to max in all. */
+static unsigned int wg_rx_channel_take_remote(struct wg_rx_channel *ch,
+					      struct sk_buff **batch,
+					      unsigned int count, unsigned int max)
+{
+	struct llist_node *nodes = llist_del_all(&ch->remote);
+	struct sk_buff *skb, *next;
+	unsigned int taken = 0;
+
+	if (nodes) {
+		nodes = llist_reverse_order(nodes);
+		llist_for_each_entry_safe(skb, next, nodes, ll_node)
+			__skb_queue_tail(&ch->backlog, skb);
+	}
+	while (count < max && (skb = __skb_dequeue(&ch->backlog)) != NULL) {
+		++taken;
+		batch[count++] = skb;
+	}
+	if (taken)
+		atomic_sub(taken, &ch->remote_queued);
+	return count;
+}
+
+static int wg_rx_channel_poll(struct napi_struct *napi, int budget)
+{
+	struct wg_rx_channel *ch = container_of(napi, struct wg_rx_channel, napi);
+	struct sk_buff *batch[WG_RX_REPLAY_BATCH_MAX];
+	u64 counter_valid = 0;
+	unsigned int taken, count, i, j, k;
+	struct endpoint endpoint;
+	struct sk_buff *skb;
+
+	/* Only this CPU's receive path stages here; after it went offline,
+	 * none does, wherever this NAPI now runs.
+	 */
+	if (ch->staged)
+		wg_rx_channel_flush(ch);
+	budget = min_t(int, budget, WG_RX_REPLAY_BATCH_MAX);
+	/* Other CPUs' packets get at least half the budget while this CPU's
+	 * own are waiting too, and the rest of it otherwise.
+	 */
+	count = wg_rx_channel_take_remote(ch, batch, 0,
+					  skb_queue_empty(&ch->queue) ? budget : budget / 2);
+	while (count < budget && (skb = __skb_dequeue(&ch->queue)) != NULL)
+		batch[count++] = skb;
+	if (count < budget)
+		count = wg_rx_channel_take_remote(ch, batch, count, budget);
+	taken = count;
+
+	for (i = count = 0; i < taken; ++i) {
+		if (wg_packet_consume_data(ch->wg, batch[i]))
+			batch[count++] = batch[i];
+	}
+	for (i = 0; i < count; ++i)
+		atomic_set(&PACKET_CB(batch[i])->state, wg_packet_decrypt_one(batch[i]));
+
+	/* Runs of one keypair: one replay lock and one reference drop each. */
+	for (i = 0; i < count; i = j) {
+		struct noise_keypair *keypair = PACKET_CB(batch[i])->keypair;
+		struct noise_replay_counter *counter = &keypair->receiving_counter;
+		struct wg_peer *peer = keypair->entry.peer;
+		struct net_device *dev = peer->device->dev;
+		bool dead = READ_ONCE(peer->is_dead);
+
+		for (j = i + 1; j < count && PACKET_CB(batch[j])->keypair == keypair; ++j)
+			;
+		spin_lock(&counter->lock);
+		for (k = i; k < j; ++k)
+			if (atomic_read(&PACKET_CB(batch[k])->state) == PACKET_STATE_CRYPTED &&
+			    __counter_validate(counter, PACKET_CB(batch[k])->nonce))
+				counter_valid |= BIT_ULL(k);
+		spin_unlock(&counter->lock);
+
+		for (k = i; k < j; ++k) {
+			skb = batch[k];
+			if (unlikely(!(counter_valid & BIT_ULL(k)) || dead)) {
+				if (atomic_read(&PACKET_CB(skb)->state) == PACKET_STATE_CRYPTED && !dead) {
+					DEV_STATS_INC(dev, rx_dropped);
+					net_dbg_ratelimited("%s: Packet has invalid nonce %llu (max %llu)\n",
+							    dev->name, PACKET_CB(skb)->nonce,
+							    READ_ONCE(counter->counter));
+				}
+				dev_kfree_skb(skb);
+				continue;
+			}
+			if (unlikely(wg_socket_endpoint_from_skb(&endpoint, skb))) {
+				DEV_STATS_INC(dev, rx_dropped);
+				dev_kfree_skb(skb);
+				continue;
+			}
+			if (unlikely(udp_hdr(skb)->dest !=
+				     htons(READ_ONCE(peer->device->incoming_port))))
+				wg_peer_rx_extra_port(peer);
+			wg_reset_packet(skb, false);
+			wg_packet_consume_data_done(peer, napi, skb, &endpoint);
+		}
+		wg_noise_keypair_put_many(keypair, j - i);
+		wg_peer_put_many(peer, j - i);
+	}
+	if (taken < budget)
+		napi_complete_done(napi, taken);
+	return taken;
+}
+
+int wg_rx_channels_init(struct wg_device *wg)
+{
+	int cpu;
+
+	wg->napi_dev = alloc_netdev_dummy(0);
+	if (!wg->napi_dev)
+		return -ENOMEM;
+	wg->rx_channels = alloc_percpu(struct wg_rx_channel);
+	if (!wg->rx_channels) {
+		wg_free_netdev_dummy(wg->napi_dev);
+		return -ENOMEM;
+	}
+	for_each_possible_cpu(cpu) {
+		struct wg_rx_channel *ch = per_cpu_ptr(wg->rx_channels, cpu);
+
+		ch->wg = wg;
+		ch->cpu = cpu;
+		ch->staged_tail = &ch->staged;
+		init_llist_head(&ch->remote);
+		INIT_CSD(&ch->csd, wg_channel_kick, &ch->napi);
+		skb_queue_head_init(&ch->queue);
+		skb_queue_head_init(&ch->backlog);
+		set_bit(NAPI_STATE_NO_BUSY_POLL, &ch->napi.state);
+		netif_napi_add(wg->napi_dev, &ch->napi, wg_rx_channel_poll);
+		napi_enable(&ch->napi);
+	}
+	return 0;
+}
+
+/* After the sockets are closed: nothing receives any more. */
+void wg_rx_channels_free(struct wg_device *wg)
+{
+	struct sk_buff *skb, *next;
+	int cpu;
+
+	/* Each waits for a poll already scheduled, and for the IPI that
+	 * schedules it; all before any purge, as a poll hands staged packets
+	 * to other channels.
+	 */
+	for_each_possible_cpu(cpu)
+		napi_disable(&per_cpu_ptr(wg->rx_channels, cpu)->napi);
+	for_each_possible_cpu(cpu) {
+		struct wg_rx_channel *ch = per_cpu_ptr(wg->rx_channels, cpu);
+
+		for (skb = ch->staged; skb; skb = next) {
+			next = skb->next;
+			kfree_skb(skb);
+		}
+		ch->staged = NULL;
+		llist_for_each_entry_safe(skb, next, llist_del_all(&ch->remote), ll_node)
+			kfree_skb(skb);
+		__skb_queue_purge(&ch->backlog);
+		__skb_queue_purge(&ch->queue);
+		__netif_napi_del(&ch->napi);
+	}
+	synchronize_net();
+	free_percpu(wg->rx_channels);
+	wg_free_netdev_dummy(wg->napi_dev);
 }

@@ -8,8 +8,7 @@
 #         IT_BIN (tools/integrity/wg-integrity), IT_STREAMS (8), IT_DUR (150s for integrity/integrity6, crossing the 120 s rekey; 60s otherwise),
 #         IT_RING/IT_PREFILL (1G/100M; 32M/3.2M under netem, where TCP is slow and must still wrap the ring)
 #         DELAY (netem delay for reorder stages, 400ms), RTO_MIN (B's inner route rto_min in integrity-reorder, 1000ms; must exceed DELAY)
-# Env (or tools/site.conf): WG (stock wg tool), BUSY_SPREAD_PCT (busy_spread_pct; 0 = queue depth only),
-# TX_STATS=1 (tx_stats_enable): print cumulative tx_stats after each stage.
+# Env (or tools/site.conf): WG (stock wg tool), RX_SPREAD (rx_spread; 0 = decrypt on the receiving CPU).
 set -euo pipefail
 [ $# -ge 2 ] || { echo "usage: $0 <ko|intree> <stage...>" >&2; exit 2; }
 KO=$1; shift
@@ -57,8 +56,7 @@ loading=1
 if [ "$KO" = intree ]; then modprobe --first-time wireguard; else
 	modprobe -a udp_tunnel ip6_udp_tunnel libcurve25519; insmod "$KO"; fi
 loaded=1
-[ "${TX_STATS:-0}" = 1 ] && echo Y > /sys/module/wireguard/parameters/tx_stats_enable
-[ -n "${BUSY_SPREAD_PCT:-}" ] && echo "$BUSY_SPREAD_PCT" > /sys/module/wireguard/parameters/busy_spread_pct
+[ -n "${RX_SPREAD:-}" ] && echo "$RX_SPREAD" > /sys/module/wireguard/parameters/rx_spread
 [ -n "${DYNDBG:-}" ] && echo 'module wireguard +p' > /sys/kernel/debug/dynamic_debug/control
 echo "module: $(cat /sys/module/wireguard/version) src_ports=$(cat /sys/module/wireguard/parameters/src_ports)"
 
@@ -85,7 +83,10 @@ sleep 0.5
 FAIL=0
 fail() { echo "FAIL: $*"; FAIL=1; }
 hs() { $A $WG show wg0 latest-handshakes | awk '{print $2}'; }
-drops() { echo "A=$($A cat /sys/class/net/wg0/statistics/rx_dropped) B=$($B cat /sys/class/net/wg0/statistics/rx_dropped)"; }
+drops() {
+	local s=/sys/class/net/wg0/statistics
+	echo "A=$($A cat $s/rx_dropped) B=$($B cat $s/rx_dropped) (tx_dropped A=$($A cat $s/tx_dropped) B=$($B cat $s/tx_dropped))"
+}
 nreset() { NSTAT_HISTORY=$D/nsA $A nstat -n; NSTAT_HISTORY=$D/nsB $B nstat -n; }
 nshow() {
 	for s in A B; do
@@ -236,6 +237,8 @@ roam)
 	$B ping -f -q -w 12 192.168.78.1 >$D/roam-ping.log 2>&1 &
 	PP=$!
 	sleep 4
+	# Older kernels (6.8) default new netns to promote_secondaries=0, where deleting .2 would also delete .3.
+	$B sysctl -qw net.ipv4.conf.vB.promote_secondaries=1
 	$B ip addr add 10.98.0.3/24 dev vB; $B ip addr del 10.98.0.2/24 dev vB
 	wait_all "$IP" "$PP" "$IPERF_PID"
 	grep -E "SUM.*receiver" $D/roam-iperf.log; tail -2 $D/roam-ping.log | head -1
@@ -404,7 +407,6 @@ EOF
 	$A ip link del wg1
 	;;
 esac
-[ "${TX_STATS:-0}" = 1 ] && echo "   tx_stats: $(cat /sys/module/wireguard/parameters/tx_stats)"
 done
 echo "=== kernel warnings since load:"
 dmesg | tail -n +$((DM0+1)) | grep -iE "BUG|WARNING|Oops|use-after|refcount|kfree|vfree|lockdep|circular|wireguard.*(error|fail)" || echo none

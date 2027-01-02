@@ -35,7 +35,17 @@ struct sockaddr_inet {
 /* Bound per-CPU workqueues are the default before WQ_PERCPU exists. */
 #define WQ_PERCPU 0
 
-#define netif_threaded_enable(dev) dev_set_threaded(dev, true)
+/* alloc_netdev_dummy() arrived in 6.10; a 6.8 dummy device is plain memory. */
+#define alloc_netdev_dummy(sizeof_priv) ({ \
+	struct net_device *__dummy = kzalloc(sizeof(*__dummy), GFP_KERNEL); \
+	if (__dummy) \
+		init_dummy_netdev(__dummy); \
+	__dummy; \
+})
+#define wg_free_netdev_dummy(dev) kfree(dev)
+
+/* GRO state moved from the NAPI into a gro_node in 6.15. */
+#define napi_gro_node(napi) (napi)
 
 /* 7.0 renamed the context and reordered the one-shot arguments. */
 #define blake2s_ctx blake2s_state

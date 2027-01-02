@@ -12,25 +12,57 @@ The wire format and handshake are unchanged. The netlink extensions are additive
 - Multicore throughput for a single peer: stock Linux WireGuard already parallelizes crypto, but has one ordered TX worker and one RX NAPI instance per peer.
   - [Per-flow UDP source ports](#per-flow-udp-source-ports): each inner flow hashes to a stable outer source port, so RSS and ECMP can spread a peer's
     traffic over queues and paths. Multiple flows can share a port.
-  - [Flow-sharded RX](#flow-sharded-rx): up to 16 RX NAPI shards per peer, batched replay checks and no peer-wide shard activation lock after startup.
-  - [Flow-sharded TX](#flow-sharded-tx): up to 16 TX shards per peer, with encryption spread over CPUs by load; no per-peer TX lock, only a per-shard one
-    for nonce and order assignment. Other flows on the same shard can pass a job still being encrypted without reordering that job's flows.
-  - Per-CPU crypto rings that keep work on awake CPUs instead of waking a different CPU per packet. Load-based selection checks at most three CPUs.
+  - [TX channels](#tx-channels): one per CPU and interface. Each inner flow hashes to a fixed CPU, as RSS maps flows to queues; that CPU's channel
+    NAPI encrypts and sends the flow's packets in softirq, with no per-peer TX worker, lock, crypt ring or reorder queue. Forwarding CPUs batch packets
+    per target channel and wake an idle channel with one IPI.
+  - [RX channels](#rx-channels): one per CPU and interface. Each outer flow hashes to a fixed CPU over all online CPUs, whichever CPU the NIC delivered
+    it to; that CPU's channel NAPI runs the data path (keypair lookup, decryption, replay check, delivery) in softirq, each step over a batch of up to
+    64 packets, with no worker, crypt ring or per-peer reorder queue. The receiving CPU only runs the IP and UDP layers, checks the WireGuard header
+    (dropping junk and queueing handshakes itself), hashes and hands data packets over, so NICs with fewer
+    RSS queues than CPUs, or that hash UDP by addresses only, still use every CPU for WireGuard: the channel hash is the module's own, of the outer
+    addresses and ports.
   - [Larger replay window](#replay-window-memory): 131,008 packets instead of 8,128, to tolerate more reordering from parallel decryption and multipath.
   - [Larger, packet-counted queues](#queue-limits-and-memory) instead of the stock 1,024-packet per-peer queues, which overflowed silently under load.
   - [Timer coalescing](#timer-coalescing): per-packet timer updates batched to at most one every 250 ms per peer.
   - No shared atomic operations for references per packet: peer and keypair reference counts are per-CPU (`percpu_ref`) instead of one shared `kref`,
-    the transmit route lookup and the per-peer queue handoff take no peer reference (RCU protects them), and the TX worker and RX poll release
-    references once per batch. RX delivery tracks flows blocked by an undecrypted packet in a hashed bitmap instead of a linear list (see
-    [Flow-sharded RX](#flow-sharded-rx)). On one 32-CPU host (`tools/fwd-bench.sh`), forwarding 64 B packets across 1,000 flows rose 9–28% at 4–16
+    the transmit route lookup and the per-peer queue handoff take no peer reference (RCU protects them), and the TX and RX channel polls release
+    references once per batch. On one 32-CPU host (`tools/fwd-bench.sh`), forwarding 64 B packets across 1,000 flows rose 9–28% at 4–16
     generator threads (8 threads: 0.92 → 1.09 Mpps, 16 threads: 1.05 → 1.31 Mpps); single-flow rates and TCP did not change beyond noise.
     Removing 5,000 peers takes slightly longer (about 0.5 s instead of 0.4 s; deleting the interface about 51 s instead of 50 s).
-  - Crypto on the current CPU, without a worker handoff, when that CPU would do it anyway (`rx_inline`, `tx_inline`; see
-    [Flow-sharded RX](#flow-sharded-rx) and [Flow-sharded TX](#flow-sharded-tx)). RX decrypts in the receive softirq when it picks the receiving CPU;
-    TX encrypts jobs of up to 64 packets transmitted from softirq (forwarding, ACK-clocked TCP). The in-order send and delivery steps are unchanged.
-    On the 32-CPU forwarding benchmark, `tx_inline` raised one flow of 64 B packets 16% (0.195 → 0.227 Mpps) and forwarded single-stream TCP 9%
-    (3.02 → 3.29 Gbit/s); `rx_inline` raised the 64 B single flow about 15–24%. Multi-flow forwarding changed by −2% to +4%. Across hosts,
-    `rx_inline` gave +4% for 4 received TCP streams (7.67 → 7.98 Gbit/s over 12 runs) with equal CPU per Gbit/s.
+  - Forwarding on one 16-CPU host (`tools/fwd-bench.sh`, pktgen 64-packet bursts on 4 of its CPUs at 4 threads, outer hash recomputed as a NIC would),
+    TX and RX channels vs the fork before them (per-peer TX shards, per-CPU crypt rings, decryption spread over CPUs):
+    - 64 B over 1,000 flows at 8 / 12 / 16 generator threads: 1.65 / 1.38 / 1.24 → 1.99 / 2.25 / 2.35 Mpps, with B dropping 0.39M instead of 5.1M
+      packets; with 4 receiving CPUs (RPS over 4 of 16, like a 4-queue NIC) 1.63 / 1.52 / 1.42 → 1.68 / 1.82 / 0.7–1.9 Mpps. One 64 B flow: 0.40
+      both. At 16 threads with 4 receiving CPUs, runs are bimodal (0.7–1.9 Mpps over 5 runs): when the generator outpaces them, the 4 receiving CPUs,
+      shared with generator threads, livelock.
+    - TCP, 2 peers × 8 streams 14.2 → 15.6 Gbit/s; 8 streams 11.2 → 9.5–12.2 Gbit/s (noisy).
+    - Costs, as one flow is encrypted by one CPU and decrypted by one CPU: single-stream TCP 4.66 → 2.89–3.24 Gbit/s, one 1434 B flow
+      4.41 → 3.34–3.49 Gbit/s. With only 8 flows per peer, flows collide on CPUs by hash: 2 peers × 8 flows 1.02 → 0.86 Mpps (64 B) and
+      9.3 → 7.8 Gbit/s (1434 B). Channels ignore load, so CPUs also busy with other work (here the generator's) keep their share of flows.
+    - RX channels hashed over all CPUs vs the previous design (decrypt on the receiving CPU, move flows off CPUs above `busy_spread_pct`): one 64 B
+      flow 0.21 → 0.40 Mpps; 64 B over 1,000 flows at 16 threads 2.21 → 2.35 Mpps with 0.39M instead of 17.9M drops, and with 4 receiving CPUs
+      0.35 → 0.7–1.9 Mpps with 6.4M instead of 45M drops in the first run; 2 peers × 8 TCP streams 18.1k → 2.1k retransmits. At 4 threads, where the 4 generator CPUs
+      now keep their share of decryption, 64 B over 1,000 flows fell 2.15 → 1.48 Mpps and 1434 B 19.6 → 13.8 Gbit/s.
+    - Keypair lookup and header checks moved from the receiving CPU to the channel's CPU too: with 4 receiving CPUs, the lookup (1.3–2.4% of
+      their time) left them, as they spend most of it in the IP/UDP stack; throughput unchanged within noise. Junk UDP and handshakes now cost a
+      handoff as well. Staging 1,024 instead of 64 packets per handoff changed neither rates, IPIs nor context switches (about 50–200 packets per IPI already).
+    - Header checks and handshake queueing moved back to the receiving CPU (stateless, so junk and handshakes no longer cost a handoff), and the
+      poll now runs lookups, decryptions and deliveries as separate passes over its batch, also for packets mapped to the receiving CPU, which were
+      decrypted one by one inside the NIC's softirq before. TX encrypts each 64-packet nonce chunk whole before sending it. On this host (shared VM, no
+      PMU counters): 64 B over 1,008 flows, 16 threads 2.21–2.38 → 2.29–2.92 Mpps over 6–7 paired runs (mean +10%, overlapping); other cases unchanged.
+    - Tried and removed: steering local TCP so that a flow's ACKs are processed, and the segments they release encrypted, on one CPU (TX mapped a
+      local TCP socket's packets by the inner flow's symmetric hash; RX delivered decrypted TCP addressed to this host on the CPU that hash maps to).
+      Order is kept either way: a flow's senders (the app thread and the CPU processing its ACKs) all append to its one channel, each hand-off a GSO
+      packet of about 47 segments, about 650 packets per sender before another takes over. Steering only added the ACK work to the encrypting CPU,
+      already the limit: against lumen1, one stream sent from here 3.94–4.00 → 3.33–3.46 Gbit/s (3 paired runs), 8 streams link-bound unchanged
+      with ~20% more receive CPU; forwarded traffic unaffected.
+  - Packets already behind the replay window are dropped before decryption instead of after. The window only moves forward, so they would be
+    rejected anyway; decrypting them first let an overloaded CPU that fell a window behind spend all its time on packets it then rejected.
+  - Tried and rejected: sending from whichever CPU finished encryption, and delivering from the CPU that decrypted inline. Both were faster on 64 B
+    (+17%, +19%), but a flow then left from two CPUs and the next hop's per-CPU queues reordered it (single-stream TCP: 27k–63k out-of-order segments
+    per 6 s instead of under 300, and −35% with inline delivery). Also rejected: moving flows off CPUs above a busy threshold (`busy_spread_pct`), on
+    TX and RX. A flow can only move once none of its packets is undelivered, which a saturated flow rarely is; moving it anyway reordered TCP, and
+    holding it until delivered collapsed forwarding at 12–16 threads. The `busy_spread_pct` and `cpu_busy` parameters have been removed.
 
 1.2.8 on both ends: 16-vCPU VMware VM ↔ 32-CPU host (i40e) over 10 GbE, through a router VM on the same ESXi host, tunnel MTU 1420, iperf3 over IPv6,
 10 s runs, received Gbit/s. UDP is paced to 9.5 Gbit/s total on the wire (8.35 Gbit/s payload) so the sender's own NIC queue does not overflow:
@@ -67,7 +99,7 @@ Earlier measurements on one peer over a 10 GbE link (16-vCPU VMware VM ↔ 32-CP
 
 8.7 Gbit/s is the most TCP can carry through the tunnel on 10 GbE at MTU 1420; plain TCP without the tunnel reaches 9.3 Gbit/s on the same link. The
 host → VM retransmits at 8+ streams (13k–63k per 10 s) match receive errors on one queue of the VM's virtual NIC (unchanged with 4,096-entry rings), not
-the tunnel. A single stream is bound by its in-order path: one flow always maps to one TX shard and one RX shard.
+the tunnel. A single stream is bound by its in-order path: one flow is sent from one CPU and received on one CPU at a time.
 
 Kernel ↔ kernel on one 16-vCPU host (two netns over veth, `tools/kk-test.sh latency peers`), against the distribution's stock module:
 
@@ -248,75 +280,68 @@ update a roaming peer's source IP, but does not change the endpoint port when
 the IP is unchanged. Therefore, a same-IP NAT port rebind is learned at the
 next handshake rather than from data packets.
 
-## Flow-sharded RX
+## RX Channels
 
-Each peer starts with one RX NAPI queue. When it sees a second distinct outer
-flow hash, the module prepares up to 16 RX shards (bounded by the online CPU
-count) in the background. Traffic stays on the original queue until it drains,
-so packets from a flow are not split during activation. Once active, the outer
-skb hash selects the shard; stock peers that send from one outer port continue
-to use one shard.
+Each interface has one receive channel per CPU:
 
-Within a shard, a decrypted packet may pass an undecrypted packet from another
-flow, but not an earlier packet with the same outer flow hash. Shards validate
-against the stock replay bitmap concurrently; it is exact in any order, so a
-fresh packet is never held back or dropped because of an older pending one. A
-packet that other shards leave more than a full window behind is rejected as
-too old, exactly as if it had arrived that late, and counted in `rx_dropped`.
-Ready packets using the same keypair are replay-checked in bounded groups, so
-normal batches amortize replay-counter lock acquisition across packets while
-retaining individual accept/reject decisions. Delivery marks flows that have an
-undecrypted packet ahead in a 1,024-bit bitmap indexed by the flow hash; a
-collision only holds a ready packet until the next poll, so order is kept.
+- The CPU that receives an outer packet (picked by the NIC's RSS, or RPS) runs only the IP and UDP layers. In WireGuard's UDP receive hook it maps a
+  hash of the packet's outer addresses and ports (jhash, with a random seed) to one online CPU, as RSS with one queue per CPU would, and hands the
+  packet over as received. It does not use `skb->hash`: `skb_get_hash()` reuses any hash flagged L4 or software, so it may be a driver's address-only
+  hash misreported as L4, or the inner packet's hash that WireGuard keeps on the outer one, inherited by a receiver over veth or loopback.
+- The receiving CPU first checks the WireGuard header, which is stateless and in the cache lines the UDP layer just read: it drops junk and queues
+  handshakes to their workers, as stock WireGuard does, so neither costs a handoff.
+- The data packet's channel runs the rest of the receive path in its NAPI, in softirq: keypair lookup and references, the early drop of packets already
+  behind the replay window, decryption, replay check, endpoint update and delivery. A poll takes up to 64 packets and runs each step over all of
+  them before the next (all lookups, then all decryptions, then replay checks and delivery), so each step's code stays in the instruction cache. The channel NAPIs belong to a
+  dummy device and are not threaded, so they run on the CPU that scheduled them. No ring, worker or per-peer reorder queue is used. A NIC with 4 RSS
+  queues thus spends 4 CPUs on the network stack only, and all CPUs on WireGuard.
+- A data packet mapped to the receiving CPU is queued to its own channel as is, and batched with the others by the same poll. Others are staged on the receiving CPU without atomics or
+  references and handed over at 64 packets, or when the receiving CPU's own channel NAPI runs at the end of its softirq round: one list splice, one count and at most
+  one wakeup per target channel. Waking takes the target NAPI's scheduled state first, so only an idle channel costs an IPI.
+- An inner flow arrives in one outer flow (this module sends it from one source port), which is received on one CPU and mapped to one channel, so it is
+  decrypted and delivered in order. Only an RSS or RPS change, or a CPU going online or offline, remaps flows, as with RPS.
+- Channels do not follow load: moving a flow needs none of its packets undelivered, which a saturated flow rarely is. A CPU busy with other work keeps
+  its share of flows. `rx_spread=0` processes packets on the receiving CPU instead, for NICs whose RSS already spreads flows over all CPUs (it saves
+  the handoff).
+- A stock peer sends from one outer port, so it is one outer flow, and one CPU decrypts it, as with stock WireGuard's single NAPI per peer.
+- The replay window stays a single window per keypair: the outer UDP port that selects a CPU is not authenticated, so per-CPU windows would allow
+  replays. Each channel poll validates its packets in batches per keypair under the window's lock. The bitmap is exact in any validation order, so
+  channels validate concurrently; a packet that other CPUs leave more than a full window behind is rejected as too old, as if it had arrived that late.
+- A channel holds up to 4,096 packets received on its own CPU and 4,096 handed over by others; beyond that, packets are dropped before processing and
+  counted in `rx_dropped`. 32 CPUs' worth of channels equals the replay window; more CPUs add capacity, not per-flow depth.
+- `tools/fwd-bench.sh` clears the hash WireGuard copies from the inner packet to the outer one (`OUTER_HASH=1`, a tc BPF program on the outer veths);
+  over veth, RPS and the stock receive path would otherwise place each flow on the CPU that encrypted it, as no NIC does. The channel choice does not
+  depend on it.
 
-Decryption prefers the CPU that received the packet while its crypto ring keeps emptying. A ring that keeps emptying does not show that the CPU has
-time to spare: a NAPI CPU can be 95% busy and still keep up. So when a CPU's busy time reaches `busy_spread_pct`, it hands off one more eighth of its
-own jobs every 2 ms, and takes them back as its busy time drops 15 points below the threshold.
-With `rx_inline` (default on), a job kept on the receiving CPU is decrypted right away in the receive softirq instead of through that CPU's ring and
-worker, which would only run after the softirq anyway; the shard's NAPI then delivers it in the same softirq pass.
+## TX Channels
 
-Each active RX shard queues at most 16,384 decrypted-or-pending packets; a full shard drops (counted in `rx_dropped`) while other shards keep accepting.
-The replay bitmap stays a single window per keypair: the outer UDP port that selects a shard is not authenticated, so per-shard windows would allow replays.
+Stock WireGuard sends each peer's packets through one serial worker, after encryption on any CPU. This module sends through one TX channel per CPU and
+interface, mirroring [RX Channels](#rx-channels):
 
-## Flow-sharded TX
-
-Stock WireGuard sends each peer's packets through one serial worker. This module splits a peer's transmit path into TX shards, so different inner flows are
-encrypted and sent in parallel while each flow keeps its order.
-
-- The shard count is the largest power of two not above min(16, online CPUs) at peer creation. The inner flow hash selects the shard.
-- Each shard picks encryption CPUs with its own cursor, which starts at the shard's CPU and moves on only when the current CPU falls behind. Light load
-  stays on a few busy CPUs instead of waking idle ones (deep C-state exits cost up to about 100 µs each); heavy load still fans out to more CPUs.
-  The sending CPU is not preferred: it is often the application's thread, and encrypting there takes CPU time from the sender.
-- With `tx_inline` (default on), a job of up to 64 packets transmitted from softirq, such as a forwarded packet or TCP output clocked by an incoming
-  ACK, is encrypted on that CPU instead of going through a ring and a worker; the shard's send worker still sends it in order. A saturated CPU hands
-  one more eighth of these jobs to the workers every 2 ms, as RX does. Jobs from application threads always go to the workers: encrypting in the
-  sender's context did not raise single-flow UDP throughput in testing.
-- When the cursor moves on, it checks up to three online CPUs for one below `busy_spread_pct` (sampled every 2 ms from the kernel's idle accounting).
-  Otherwise it uses normal rotation. The separate full-ring fallback tries up to three additional CPUs. Both limits apply on TX and RX.
-  A CPU whose ring keeps emptying is not left just for being busy: on TX that busy time is mostly
-  its own encryption, and leaving early spread jobs over idle CPUs and cost up to 20% at 8 streams.
-- Each shard's in-order send worker runs on a fixed CPU, spread across shards and peers. It is not moved off busy CPUs: a moved worker kept landing
-  on CPUs running encryption and waited about 1 ms for its turn, which cost about 40% at 8 streams.
-- There is no per-peer TX lock. Each shard has its own lock around taking its staged packets, reserving their nonces (one atomic per batch on the
-  session's counter) and queueing them for in-order sending; handing jobs to encryption workers happens after it is released. Senders of different
-  shards never wait on each other, and nonces stay ascending within each shard.
-- Order is kept per inner flow, not per shard. Several flows can share a shard; while the oldest job of a shard is still being encrypted, the shard's
-  sender looks up to 64 jobs further and sends the encrypted ones whose flows no earlier unsent job shares. Each job carries a 32-bit mask of its
-  flows' hashes; a collision only makes a job wait as before, never reorders a flow.
-- Each shard stages up to 1,024 packets while no session key is available; the oldest are dropped first.
-- A shard drops packets more than 120,000 behind the next nonce at send time, leaving headroom inside this module's 131,008-packet replay window.
-  A stalled shard (e.g. its CPU preempted) therefore loses only its own stale packets; other shards keep
-  sending.
+- `wg_xmit()` runs on the CPU that produced the packet: for forwarded traffic, the CPU the NIC's RSS (or RPS) picked; for local traffic, the sending
+  thread's CPU. It looks up the peer there (the route may only be valid in that context, and ICMP errors need it), then maps the inner flow hash to one
+  online CPU. That CPU's channel NAPI segments GSO packets, encrypts and sends them, run to completion. The NAPIs belong to the same dummy device as
+  the RX channels and are not threaded.
+- A flow is always sent from the same CPU, through the same per-CPU queues further on (a veth backlog, a NIC TX queue), so it stays in order; only a CPU
+  going online or offline remaps flows. One flow is encrypted by one CPU, and many flows by all of them.
+- Forwarded packets are staged on the producing CPU without atomics and handed over when its own channel's NAPI runs, at the end of the softirq round:
+  one list splice, one count and at most one wakeup per target channel. Local traffic is queued at once, since a local flow is produced on the sender's
+  CPU and the CPUs its ACKs arrive on, in turns that staging could reorder; GSO batches it anyway. Only an idle channel costs an IPI, as on receive.
+- Nonces are reserved from the session's counter with one atomic operation per 64 packets, right before encrypting them. Since every CPU does the
+  same, a packet's nonce trails the newest reserved one by at most about 64 per CPU sending to that peer, well inside a stock receiver's 8,128-packet
+  replay window, so there is no stale-packet check. There is no per-peer TX lock. Each such chunk is encrypted whole, then sent, so the cipher and
+  the UDP/IP send path do not take turns in the instruction cache.
+- Each peer stages up to 1,024 packets while no session key is available; the oldest are dropped first. While any are staged, every CPU stages that
+  peer's new packets behind them, and one CPU at a time sends them once a key arrives, so each flow keeps its order.
+- A channel accepts up to 4,096 queued packets (GSO segments counted); beyond that, packets are dropped and counted in `tx_dropped`.
 
 ## Queue Limits and Memory
 
 | Queue | Limit | Notes |
 |-------|-------|-------|
-| TX staging | 1,024 packets per TX shard | Oldest dropped first |
-| TX crypto/send | 65,536 packets per peer, shared by its TX shards | Counted per packet; released when the shard dequeues |
-| TX nonce distance | 120,000 per peer | Older packets are dropped at send; keeps nonces within the receiver's replay window |
-| RX per shard | 16,384 packets per active shard | Up to 262,144 per peer at 16 shards (roughly 590 MiB of skbs in the worst case) |
-| Device crypto rings | 2,097,152 slots per direction, split across online CPUs | About 16 MiB of pointers per direction per interface on 64-bit, allocated at creation |
+| TX staging | 1,024 packets per peer | Oldest dropped first |
+| TX channel | 4,096 packets per CPU, GSO segments counted | Dropped at transmit, counted in `tx_dropped` |
+| RX channel | 4,096 packets received on its CPU, plus 4,096 handed over by other CPUs | Dropped before processing, counted in `rx_dropped` |
 
 Queue limits count packets, not bytes; skb memory is allocated only as packets are queued.
 
@@ -325,20 +350,16 @@ Queue limits count packets, not bytes; skb memory is allocated only as packets a
 | Parameter | Default | Meaning |
 |-----------|---------|---------|
 | `src_ports` | 64 | Outer UDP source ports per peer; see [Per-Flow UDP Source Ports](#per-flow-udp-source-ports). |
-| `busy_spread_pct` | 90 | CPU busy % at which RX hands off part of the receiving CPU's decryption, TX inline encryption hands off part of its jobs, and crypto cursors moving on skip that CPU; 0 uses queue depth only. |
-| `rx_inline` | Y | Decrypt in the receive softirq when RX keeps the job on the receiving CPU, instead of queueing it to that CPU's worker. |
-| `tx_inline` | Y | Encrypt jobs of up to 64 packets transmitted from softirq on that CPU while it is not saturated, instead of handing them to a worker. |
-| `cpu_busy` | read-only | Last sampled busy % per online CPU, as used by `busy_spread_pct`. |
-| `tx_stats_enable` | N | Count TX jobs, cross-flow bypasses, held jobs and enqueue-to-send wait. Costs a clock read per job at enqueue. |
-| `tx_stats` | read-only | `jobs N bypassed N held N wait_us_log2 <21 counts>`; approximate log₂ wait in µs, last bucket includes overflow. The worker samples once per jiffy per run. |
+| `rx_spread` | Y | Process each outer flow on the CPU its hash maps to; N processes it on the CPU that received it (see [RX Channels](#rx-channels)). |
 
-Runtime-writable parameters are under `/sys/module/wireguard/parameters/`. Shard counts follow the online CPU count and are not configurable.
+Runtime-writable parameters are under `/sys/module/wireguard/parameters/`. Channel counts follow the CPU count and are not configurable.
 
 ## Interoperability With Stock Peers
 
 The wire format and handshake are unchanged, and the stock `wg` tool configures this module. Stock peers interoperate with these notes:
 
-- A stock peer sends from one UDP port, so its traffic uses a single RX shard here; transmit sharding toward it still applies.
+- A stock peer sends from one UDP port, so one CPU at a time decrypts its traffic here (see [RX Channels](#rx-channels)); TX channels toward it
+  still spread its inner flows over CPUs.
 - Data from this module's extra source ports would make a stock peer follow the last port it heard from and reorder flows. The fallback described in the
   source-port section detects such peers and sends all their data from the listen port.
 - Limits are sized for receivers running this module (131,008-packet replay window). A stock receiver's 8,128-packet window can drop packets under heavy

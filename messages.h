@@ -51,17 +51,7 @@ enum limits {
 	MAX_TIMER_HANDSHAKES = 90 / REKEY_TIMEOUT,
 	MAX_QUEUED_INCOMING_HANDSHAKES = 65536, /* TODO: replace this with DQL */
 	INCOMING_HANDSHAKES_UNDER_LOAD = 512,
-	MAX_STAGED_PACKETS = 1024, /* Per TX shard. */
-	/* TX packets per peer, shared by all TX shards. */
-	MAX_QUEUED_PACKETS_TX_PER_PEER = 65536, /* TODO: replace this with DQL */
-	MAX_QUEUED_PACKETS_RX_PER_SHARD = 16384,
-	/* Nonce distance past which the TX worker drops a packet as stale, inside
-	 * the modded replay window.
-	 */
-	MAX_INFLIGHT_PACKETS = 120000,
-	/* Device encrypt/decrypt capacity, independent of peer RX shard limits.
-	 */
-	MAX_QUEUED_PACKETS_DEVICE = 32 * MAX_QUEUED_PACKETS_TX_PER_PEER
+	MAX_STAGED_PACKETS = 1024 /* Per peer, waiting for a key. */
 };
 
 enum message_type {

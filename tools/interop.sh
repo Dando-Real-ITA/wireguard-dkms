@@ -2,7 +2,7 @@
 # Kernel <-> unmodified wireguard-go functional matrix, each peer in its own netns over veth. Run as root.
 # Usage: interop.sh <path-to-wireguard.ko|intree> <stage...>
 # Stages: basic ports rebind reorder dup rekey churn
-# Env (or tools/site.conf): WG (stock wg tool), WGGO (wireguard-go binary).
+# Env (or tools/site.conf): WG (stock wg tool), WGGO (wireguard-go binary), RX_SPREAD (rx_spread).
 set -euo pipefail
 [ $# -ge 2 ] || { echo "usage: $0 <ko|intree> <stage...>" >&2; exit 2; }
 KO=$1; shift
@@ -51,6 +51,7 @@ loading=1
 if [ "$KO" = intree ]; then modprobe --first-time wireguard; else
 	modprobe -a udp_tunnel ip6_udp_tunnel libcurve25519; insmod "$KO"; fi
 loaded=1
+[ -n "${RX_SPREAD:-}" ] && echo "$RX_SPREAD" > /sys/module/wireguard/parameters/rx_spread
 echo "module: $(dmesg | grep "WireGuard .* loaded" | tail -1 | sed "s/.*WireGuard/WireGuard/")"
 
 ip link add vA netns wgA type veth peer name vB netns wgB

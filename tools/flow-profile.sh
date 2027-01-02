@@ -5,20 +5,18 @@
 # driver) is the per-packet cost that outer UDP GSO would amortize; "outer rx" is its receive-side counterpart (UDP GRO).
 # usage: flow-profile.sh <ko|intree> [case...]    (normal user, uses sudo -A)
 #   cases: tcp udp (this host sends), tcp-r udp-r (remote sends); default: tcp tcp-r udp udp-r
-# env: BUSY_SPREAD_PCT (busy_spread_pct of the local module), T (20 s), P (1 stream), UDP_LEN (1300 B payload), UDP_RATE (iperf3 -b per stream; default keeps the total at UDP_WIRE_MBIT=9500 on the wire, 0 = unpaced), OUT (/tmp/flowprof), TOP (12 symbols per hot CPU)
+# env: RX_SPREAD (rx_spread of the local module), T (20 s), P (1 stream), UDP_LEN (1300 B payload), UDP_RATE (iperf3 -b per stream; default keeps the total at UDP_WIRE_MBIT=9500 on the wire, 0 = unpaced), OUT (/tmp/flowprof), TOP (12 symbols per hot CPU)
 . "$(dirname "$0")/lib.sh"
 KO=${1:?usage: flow-profile.sh <ko|intree> [case...]}; shift
 T=${T:-20}; [ "$T" -ge 14 ] || { echo "T must be >= 14 (the sample window ends 12 s into each run)" >&2; exit 1; }
 P=${P:-1}; UDP_LEN=${UDP_LEN:-1300}; TOP=${TOP:-12}
 UDP_RATE=${UDP_RATE:-$(udp_rate "$P" "$UDP_LEN")} || exit 1
 OUT=${OUT:-/tmp/flowprof}; mkdir -p "$OUT"
-STATS=/sys/module/wireguard/parameters/tx_stats
 
 trap tunnel_down EXIT
 tunnel_up "$KO" || exit 1
 trap 'set +e; $RM "$SRV_STOP; sudo -n rm -f /tmp/wgtest-perf.data /tmp/wgtest-mp"; tunnel_down' EXIT
-[ -e ${STATS}_enable ] && echo Y | sudo -A tee ${STATS}_enable >/dev/null
-[ -n "${BUSY_SPREAD_PCT:-}" ] && echo "$BUSY_SPREAD_PCT" | sudo -A tee /sys/module/wireguard/parameters/busy_spread_pct >/dev/null
+[ -n "${RX_SPREAD:-}" ] && echo "$RX_SPREAD" | sudo -A tee /sys/module/wireguard/parameters/rx_spread >/dev/null
 $RM "$SRV_START" || exit 1
 echo "local $(cat /sys/module/wireguard/version) remote $($RM cat /sys/module/wireguard/version); P=$P T=${T}s"
 for c in ${*:-tcp tcp-r udp udp-r}; do
@@ -33,16 +31,12 @@ for c in ${*:-tcp tcp-r udp udp-r}; do
 	$X iperf3 -6 -c "$RWG" -t $T -P $P $args --json > $OUT/iperf.$c.json 2> $OUT/iperf.$c.err &
 	IP=$!
 	sleep 4
-	cat $STATS > $OUT/txs.local.0 2>/dev/null
-	$RM "cat $STATS 2>/dev/null" > $OUT/txs.remote.0
 	mpstat -P ALL 8 1 > $OUT/mpstat.local.$c &
 	MP=$!
 	$RM "mpstat -P ALL 8 1 > /tmp/wgtest-mp & sudo -n perf record -a -o /tmp/wgtest-perf.data -- sleep 8 >/dev/null 2>&1; wait" &
 	RP=$!
 	sudo -A perf record -a -o $OUT/perf.$c.data -- sleep 8 >/dev/null 2>&1
 	wait $RP $MP
-	cat $STATS > $OUT/txs.local.1 2>/dev/null
-	$RM "cat $STATS 2>/dev/null" > $OUT/txs.remote.1
 	sudo -A perf report -i $OUT/perf.$c.data --no-children --sort cpu,sym --stdio -g none 2>/dev/null | grep -E '^ +[0-9]' > $OUT/perf.local.$c
 	$RM "sudo -n perf report -i /tmp/wgtest-perf.data --no-children --sort cpu,sym --stdio -g none 2>/dev/null | grep -E '^ +[0-9]'; \
 		sudo -n rm -f /tmp/wgtest-perf.data" > $OUT/perf.remote.$c
@@ -64,13 +58,13 @@ CATS = [
 	("inner stack+copy", r"^_*tcp[46]?_"),
 	("wg queue/order", r"^wg_(packet_rx|xmit)"),
 	("crypto", r"chacha|poly1305|blake2|curve25519|(en|de)crypt_packet"),
-	("outer xmit", r"wg_packet_create_data_done|wg_socket_send|^send[46]$|udp_tunnel|ip6?_(finish_)?output|ip6_xmit|ip_local_out|ip6?_local_out"
+	("outer xmit", r"wg_tx_encrypt_send|wg_socket_send|^send[46]$|udp_tunnel|ip6?_(finish_)?output|ip6_xmit|ip_local_out|ip6?_local_out"
 		r"|__ip6?_finish_output|neigh|dev_queue_xmit|dev_hard_start_xmit|sch_direct_xmit|__qdisc_run|validate_xmit|_xmit_frame|_xmit$|udp6?_send_skb"
 		r"|udp_set_csum|udp6_set_csum|xmit_one|netdev_core_pick|skb_tx_hash|fib6?_|ip6?_route|dst_|ip6_dst"),
 	("outer rx", r"wg_receive|udp6?_(queue_)?rcv|__udp6?_lib|udp_unicast|ip6?_rcv|ip6?_input|ip6?_protocol_deliver|ip6_sublist|__netif_receive|netif_receive"
 		r"|napi_gro|gro_|_clean_rx|_rq_rx|_poll$|vmxnet3_rq|i40e_clean|build_skb|napi_build|page_pool|skb_free_head|kmem_cache"),
 	("wg queue/order", r"^wg_(packet_)?(tx_worker|rx_|rx_poll|decrypt_worker|encrypt_worker|consume|queue|prev_queue|send_staged|xmit|stage|reserve)|ptr_ring"
-		r"|wg_packet_rx|wg_packet_tx|wg_tx_job|wg_noise|wg_allowed|wg_timers|wg_peer|counter_validate|wg_index"),
+		r"|wg_packet_rx|wg_packet_tx|wg_tx_channel|wg_tx_send_list|wg_noise|wg_allowed|wg_timers|wg_peer|counter_validate|wg_index"),
 	("inner stack+copy", r"^tcp_|^__tcp|^udp_sendmsg|^udpv6_sendmsg|copy_user|copy_to|copy_from|_copy_|csum|memcpy|memmove|skb_copy|^inet6?_|sock_|^__sys"
 		r"|^do_syscall|entry_SYSCALL|^__x64_sys|syscall|ip6?_append|__ip6_make_skb|skb_segment|tcp6?_gso|__skb_datagram|skb_release|kfree_skb|__alloc_skb"
 		r"|^napi_consume|consume_skb|__dev_kfree|skb_attempt|^skb_"),
@@ -116,10 +110,6 @@ for host in ("local", "remote"):
 		syms = sorted(((p, s) for s, p in cpu[c].items() if cat(s) != "idle"), reverse=True)[:top]
 		n = sum(p for s, p in cpu[c].items() if cat(s) != "idle") or 1
 		print("       " + ", ".join("%s %.0f%% [%s]" % (s, 100 * p / n, cat(s)) for p, s in syms))
-	a = open(f"{out}/txs.{host}.0").read().split(); b = open(f"{out}/txs.{host}.1").read().split()
-	if a and b:
-		d = [int(y) - int(x) for x, y in zip(a[1:6:2], b[1:6:2])]
-		print("     tx_stats over the sample: jobs %d bypassed %d held %d" % tuple(d))
 EOF
 	sleep 2
 done

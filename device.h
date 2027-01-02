@@ -18,6 +18,8 @@
 #include <linux/mutex.h>
 #include <linux/net.h>
 #include <linux/ptr_ring.h>
+#include <linux/llist.h>
+#include <linux/smp.h>
 
 struct wg_device;
 struct sock;
@@ -35,44 +37,71 @@ struct wg_socket_pool {
 struct multicore_worker {
 	void *ptr;
 	struct work_struct work;
-	struct sk_buff **batch;
-	unsigned int cpu;
-	/* RX: jobs this CPU queued to its own ring since that ring was last seen
-	 * empty; written only by this CPU's softirq.
-	 */
-	unsigned int self_batch;
-	/* Eighths of this CPU's own jobs diverted while it is saturated, the
-	 * jiffies of the last adjustment, and a job counter to apply it: RX
-	 * prefer-self, and TX inline encryption (tx_inline).
-	 */
-	unsigned int self_spill;
-	unsigned int self_spill_seq;
-	unsigned long self_spill_stamp;
 };
 
 struct crypt_queue {
-	/* One ring per CPU id, owned by that CPU's worker, or a single shared ring. */
-	struct ptr_ring *rings;
-	unsigned int nr_rings;
+	struct ptr_ring ring;
 	struct multicore_worker __percpu *worker;
 	int last_cpu;
-	unsigned int batch;
 };
 
-struct prev_queue {
-	struct sk_buff *head, *tail, *peeked;
-	struct { struct sk_buff *next, *prev; } empty; // Match first 2 members of struct sk_buff.
-	atomic_t count;
-	atomic_t *shared_count; /* Optional peer-wide packet cap across TX shards. */
+/* RX channel of one CPU (see receive.c). Other CPUs add packets to remote and
+ * account them in remote_queued; the rest is this CPU's, with BH disabled.
+ */
+struct wg_rx_channel {
+	/* Packets received on other CPUs, as received. */
+	struct llist_head remote;
+	/* Packets in remote and in backlog. */
+	atomic_t remote_queued;
+	/* Schedules napi from the CPU that took its scheduled state. */
+	call_single_data_t csd;
+	/* Data packets received here for this channel, not yet processed. */
+	struct sk_buff_head queue ____cacheline_aligned_in_smp;
+	/* Packets taken from remote, in order, not yet processed. */
+	struct sk_buff_head backlog;
+	struct napi_struct napi;
+	struct wg_device *wg;
+	int cpu;
+	/* Packets received here for other channels, in order, until napi
+	 * hands them over.
+	 */
+	struct sk_buff *staged, **staged_tail;
+	unsigned int staged_count;
+};
+
+/* TX channel of one CPU (see send.c). Any CPU adds packets to list and
+ * accounts them in queued; the rest is this CPU's, with BH disabled.
+ */
+struct wg_tx_channel {
+	struct llist_head list;
+	atomic_t queued;
+	/* Schedules napi from the CPU that took its scheduled state. */
+	call_single_data_t csd;
+	/* Packets taken from list and not yet sent, in order. */
+	struct sk_buff_head backlog ____cacheline_aligned_in_smp;
+	struct napi_struct napi;
+	struct wg_device *wg;
+	int cpu;
+	/* Forwarded packets produced on this CPU, for any channel, in order,
+	 * until napi hands them over.
+	 */
+	struct sk_buff *staged, **staged_tail;
+	unsigned int staged_count;
 };
 
 struct wg_device {
 	struct net_device *dev;
-	struct crypt_queue encrypt_queue, decrypt_queue, handshake_queue;
+	struct wg_rx_channel __percpu *rx_channels;
+	struct wg_tx_channel __percpu *tx_channels;
+	/* Owns the channel NAPIs: never threaded, so they run in the softirq of
+	 * their CPU.
+	 */
+	struct net_device *napi_dev;
+	struct crypt_queue handshake_queue;
 	struct wg_socket_pool __rcu *socket_pool;
 	struct net __rcu *creating_net;
 	struct noise_static_identity static_identity;
-	struct workqueue_struct *packet_crypt_wq,*handshake_receive_wq, *handshake_send_wq;
+	struct workqueue_struct *handshake_receive_wq, *handshake_send_wq;
 	struct cookie_checker cookie_checker;
 	struct pubkey_hashtable *peer_hashtable;
 	struct index_hashtable *index_hashtable;
